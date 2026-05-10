@@ -15,6 +15,10 @@ export function AuthProvider({ children }) {
   }, []);
 
   const login = async (email, password) => {
+    if (!window.api?.login) {
+      return { success: false, error: "System bridge not initialized." };
+    }
+    
     const result = await window.api.login({ email, password });
     if (result.success) {
       setUser(result.user);

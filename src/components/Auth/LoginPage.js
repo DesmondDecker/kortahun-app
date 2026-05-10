@@ -19,12 +19,26 @@ export default function LoginPage() {
 
   const handleSubmit = async (e) => {
     e.preventDefault();
-    if (!email || !password) { setError('Please enter email and password.'); return; }
-    setLoading(true); setError('');
-    const result = await login(email, password);
-    setLoading(false);
-    if (result.success) navigate('/dashboard');
-    else setError(result.error || 'Login failed');
+    if (!email || !password) { 
+      setError('Please enter email and password.'); 
+      return; 
+    }
+    if (!window.api) {
+      setError('Application still loading. Please try again in a moment.');
+      return;
+    }
+    
+    setLoading(true); 
+    setError('');
+    try {
+      const result = await login(email, password);
+      if (result.success) navigate('/dashboard');
+      else setError(result.error || 'Login failed');
+    } catch (err) {
+      setError('Database connection error. Please restart the app.');
+    } finally {
+      setLoading(false);
+    }
   };
 
   return (

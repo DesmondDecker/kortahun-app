@@ -32,7 +32,10 @@ export function SettingsProvider({ children }) {
 
   const fmt = (amount) => {
     const sym = settings.currency || 'SLE';
-    return `${sym} ${Number(amount || 0).toLocaleString()}`;
+    return `${sym} ${Number(amount || 0).toLocaleString(undefined, { // Changed minimumFractionDigits to 0
+      minimumFractionDigits: 0,
+      maximumFractionDigits: 2,
+    })}`;
   };
 
   return (

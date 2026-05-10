@@ -18,7 +18,7 @@ contextBridge.exposeInMainWorld('api', {
   getCustomerById:(id)=> ipcRenderer.invoke('customers:getById', id),
   createCustomer: (d) => ipcRenderer.invoke('customers:create', d),
   updateCustomer: (d) => ipcRenderer.invoke('customers:update', d),
-  deleteCustomer: (id)=> ipcRenderer.invoke('customers:delete', id),
+  deleteCustomer: (d) => ipcRenderer.invoke('customers:delete', d),
 
   // Vehicles
   getVehicles:   (f) => ipcRenderer.invoke('vehicles:getAll', f),
@@ -39,10 +39,13 @@ contextBridge.exposeInMainWorld('api', {
   updateDelivery:      (d)  => ipcRenderer.invoke('deliveries:update', d),
   deleteDelivery:      (id) => ipcRenderer.invoke('deliveries:delete', id),
   regenerateFiles:     (id) => ipcRenderer.invoke('deliveries:regenerateFiles', id),
+  generateCompiledDocs:(d)  => ipcRenderer.invoke('deliveries:generateCompiled', d),
 
   // Payments
   getPayments:      (f) => ipcRenderer.invoke('payments:getAll', f),
   createPayment:    (d) => ipcRenderer.invoke('payments:create', d),
+  updatePayment:    (d) => ipcRenderer.invoke('payments:update', d),
+  deletePayment:    (d) => ipcRenderer.invoke('payments:delete', d),
   getDailySummary:  (d) => ipcRenderer.invoke('payments:dailySummary', d),
 
   // Reports
@@ -50,6 +53,8 @@ contextBridge.exposeInMainWorld('api', {
   getVehicleReport:     (f)  => ipcRenderer.invoke('reports:vehicle', f),
   getOutstandingReport: ()   => ipcRenderer.invoke('reports:outstanding'),
   exportReportCSV:      (d)  => ipcRenderer.invoke('reports:exportCSV', d),
+  getAuditLogs:         ()   => ipcRenderer.invoke('reports:auditLogs'),
+  getDriverLog:         (f)  => ipcRenderer.invoke('reports:driverLog', f),
 
   // Users
   getUsers:    ()   => ipcRenderer.invoke('users:getAll'),
@@ -60,6 +65,7 @@ contextBridge.exposeInMainWorld('api', {
   // File system
   openFolder:      (p)  => ipcRenderer.invoke('fs:openFolder', p),
   openFile:        (p)  => ipcRenderer.invoke('fs:openFile', p),
+  showItem:        (p)  => ipcRenderer.invoke('fs:showItem', p),
   selectDirectory: ()   => ipcRenderer.invoke('fs:selectDirectory'),
   fileExists:      (p)  => ipcRenderer.invoke('fs:fileExists', p),
 

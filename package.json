@@ -6,8 +6,8 @@
   "homepage": "./",
   "author": "Kortahun United",
   "scripts": {
-    "dev": "concurrently \"cross-env BROWSER=none react-scripts start\" \"wait-on http://localhost:3000 && cross-env ELECTRON_START_URL=http://localhost:3000 electron .\"",
-    "react-start": "react-scripts start",
+    "dev": "concurrently \"npm run react-start\" \"wait-on http://localhost:3000 && cross-env ELECTRON_START_URL=http://localhost:3000 electron .\"",
+    "react-start": "cross-env DANGEROUSLY_DISABLE_HOST_CHECK=true react-scripts start",
     "electron-dev": "cross-env ELECTRON_START_URL=http://localhost:3000 electron .",
     "build": "react-scripts build && electron-builder --win --x64",
     "react-build": "react-scripts build",
@@ -42,6 +42,7 @@
     "development": ["last 1 chrome version"]
   },
   "build": {
+    "extends": null,
     "appId": "com.kortahun.waterlogistics",
     "productName": "Kortahun Water Logistics",
     "copyright": "Copyright © 2026 Kortahun United",

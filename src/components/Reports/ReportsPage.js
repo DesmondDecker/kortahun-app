@@ -23,10 +23,16 @@ export default function ReportsPage() {
   const [vehicleDateTo,   setVehicleDateTo]   = useState('');
   const [outstanding, setOutstanding]     = useState([]);
   const [outLoading,  setOutLoading]      = useState(false);
+  const [auditLogs,   setAuditLogs]       = useState([]);
+  const [auditLoading, setAuditLoading]   = useState(false);
+  const [driverLog,   setDriverLog]       = useState([]);
+  const [driverLoading, setDriverLoading] = useState(false);
+  const [driverDateFrom, setDriverDateFrom] = useState('');
   const toast = useToast();
   const { fmt } = useSettings();
 
   const loadDaily = async () => {
+    if (!window.api) return;
     setDailyLoading(true);
     const data = await window.api.getDailyReport(dailyDate);
     setDailyData(data);
@@ -34,6 +40,7 @@ export default function ReportsPage() {
   };
 
   const loadVehicle = async () => {
+    if (!window.api) return;
     setVehicleLoading(true);
     const data = await window.api.getVehicleReport({ dateFrom: vehicleDateFrom, dateTo: vehicleDateTo });
     setVehicleData(data || []);
@@ -41,10 +48,36 @@ export default function ReportsPage() {
   };
 
   const loadOutstanding = async () => {
+    if (!window.api) return;
     setOutLoading(true);
     const data = await window.api.getOutstandingReport();
     setOutstanding(data || []);
     setOutLoading(false);
+  };
+
+  const loadAuditLogs = async () => {
+    if (!window.api) return;
+    setAuditLoading(true);
+    const data = await window.api.getAuditLogs();
+    setAuditLogs(data || []);
+    setAuditLoading(false);
+  };
+
+  const loadDriverLog = async () => {
+    if (!window.api) return;
+    setDriverLoading(true);
+    const data = await window.api.getDriverLog({ dateFrom: driverDateFrom });
+    setDriverLog(data || []);
+    setDriverLoading(false);
+  };
+
+  const getWeekRange = (dateStr) => {
+    const d = new Date(dateStr);
+    const day = d.getDay();
+    const diff = d.getDate() - day + (day === 0 ? -6 : 1); // Monday
+    const monday = new Date(d.setDate(diff));
+    const sunday = new Date(new Date(monday).setDate(monday.getDate() + 6));
+    return `Week: ${monday.toISOString().split('T')[0]} to ${sunday.toISOString().split('T')[0]}`;
   };
 
   const exportDailyCSV = () => {
@@ -52,6 +85,7 @@ export default function ReportsPage() {
     const headers = ['Delivery No.','Customer','Account','Vehicle','Driver','Service','Qty(L)','Total','Received','Outstanding','Status'];
     const rows = dailyData.deliveries.map(d => [d.delivery_number, d.full_name, d.account_number, d.vehicle_number||'', d.driver_name||'', d.service_type, d.quantity_litres, d.total_amount, d.cash_received, d.outstanding_balance, d.payment_status]);
     const csv = [headers, ...rows].map(r => r.map(v => `"${String(v??'').replace(/"/g,'""')}"`).join(',')).join('\n');
+    if (!window.api) return;
     window.api.exportReportCSV({ data: csv, filename: `daily-report-${dailyDate}.csv` }).then(() =>
       toast({ title: 'Daily report exported', status: 'success', duration: 2000 })
     );
@@ -62,6 +96,7 @@ export default function ReportsPage() {
     const headers = ['Customer','Account','Phone','Area','Service Type','Total Outstanding','Deliveries'];
     const rows = outstanding.map(c => [c.full_name, c.account_number, c.phone||'', c.area||'', c.service_type, c.total_outstanding, c.delivery_count]);
     const csv = [headers, ...rows].map(r => r.map(v => `"${String(v??'').replace(/"/g,'""')}"`).join(',')).join('\n');
+    if (!window.api) return;
     window.api.exportReportCSV({ data: csv, filename: `outstanding-report-${Date.now()}.csv` }).then(() =>
       toast({ title: 'Outstanding report exported', status: 'success', duration: 2000 })
     );
@@ -72,6 +107,7 @@ export default function ReportsPage() {
     const headers = ['Delivery No.','Date','Customer','Account','Driver','Service','Qty(L)','Total','Received','Outstanding','Status'];
     const rows = vehicleData.map(d => [d.delivery_number, d.delivery_date, d.full_name, d.account_number, d.driver_name||'', d.service_type, d.quantity_litres, d.total_amount, d.cash_received, d.outstanding_balance, d.payment_status]);
     const csv = [headers, ...rows].map(r => r.map(v => `"${String(v??'').replace(/"/g,'""')}"`).join(',')).join('\n');
+    if (!window.api) return;
     window.api.exportReportCSV({ data: csv, filename: `vehicle-report-${Date.now()}.csv` }).then(() =>
       toast({ title: 'Vehicle report exported', status: 'success', duration: 2000 })
     );
@@ -91,6 +127,12 @@ export default function ReportsPage() {
           </Tab>
           <Tab fontSize="sm" fontWeight="600" borderRadius="8px" _selected={{ bg: 'blue.600', color: 'white' }}>
             <Icon as={MdWarning} mr={2} />Outstanding Payments
+          </Tab>
+          <Tab fontSize="sm" fontWeight="600" borderRadius="8px" _selected={{ bg: 'blue.600', color: 'white' }}>
+            <Icon as={MdDirectionsCar} mr={2} />Driver Log
+          </Tab>
+          <Tab fontSize="sm" fontWeight="600" borderRadius="8px" _selected={{ bg: 'blue.600', color: 'white' }}>
+            <Icon as={MdBarChart} mr={2} />Audit Logs
           </Tab>
         </TabList>
 
@@ -292,6 +334,113 @@ export default function ReportsPage() {
               </>
             ) : (
               <EmptyState icon={MdWarning} title="No outstanding balances" message="Click 'Load Report' to check outstanding payments." action={loadOutstanding} actionLabel="Load Report" />
+            )}
+          </TabPanel>
+
+          {/* ── Driver Activity Log ────────────────────────────────────── */}
+          <TabPanel p={0}>
+            <Card mb={4}>
+              <Flex wrap="wrap" gap={3} align="flex-end">
+                <Box>
+                  <Text fontSize="xs" color="gray.500" mb={1}>Show records from</Text>
+                  <input
+                    type="date" value={driverDateFrom} onChange={e => setDriverDateFrom(e.target.value)}
+                    style={{ height:'36px', padding:'0 8px', borderRadius:'8px', border:'1px solid #E2E8F0', fontSize:'14px' }}
+                  />
+                </Box>
+                <Button size="sm" colorScheme="blue" leftIcon={<Icon as={MdRefresh} />} onClick={loadDriverLog}>Load Log</Button>
+              </Flex>
+            </Card>
+
+            {driverLoading ? <LoadingState /> : driverLog.length > 0 ? (
+              <Card p={0}>
+                <Box overflowX="auto">
+                  <Table size="sm" variant="simple">
+                    <Thead bg="gray.50">
+                      <Tr>
+                        <Th>Date</Th>
+                        <Th>Driver</Th>
+                        <Th>Vehicle</Th>
+                        <Th>Trips</Th>
+                        <Th>Client</Th>
+                        <Th>Destination</Th>
+                      </Tr>
+                    </Thead>
+                    <Tbody>
+                      {(() => {
+                        let lastWeek = null;
+                        return driverLog.map((log, idx) => {
+                          const week = getWeekRange(log.delivery_date);
+                          const showDivider = week !== lastWeek;
+                          lastWeek = week;
+                          
+                          return (
+                            <React.Fragment key={idx}>
+                              {showDivider && (
+                                <Tr bg="blue.50">
+                                  <Td colSpan={6} py={2}>
+                                    <HStack>
+                                      <Icon as={MdCalendarToday} color="blue.500" boxSize={3} />
+                                      <Text fontSize="xs" fontWeight="800" color="blue.700" textTransform="uppercase" letterSpacing="wider">
+                                        {week}
+                                      </Text>
+                                    </HStack>
+                                  </Td>
+                                </Tr>
+                              )}
+                              <Tr _hover={{ bg: 'gray.50' }}>
+                                <Td fontSize="xs">{log.delivery_date}</Td>
+                                <Td fontSize="xs" fontWeight="bold">{log.driver_name || 'N/A'}</Td>
+                                <Td fontSize="xs" fontFamily="mono">{log.vehicle_number || 'N/A'}</Td>
+                                <Td fontSize="xs" fontWeight="bold" textAlign="center">{log.number_of_trips}</Td>
+                                <Td fontSize="xs">{log.customer_name}</Td>
+                                <Td fontSize="xs" color="gray.600" maxW="200px" isTruncated>{log.delivery_location}</Td>
+                              </Tr>
+                            </React.Fragment>
+                          );
+                        });
+                      })()}
+                    </Tbody>
+                  </Table>
+                </Box>
+              </Card>
+            ) : (
+              <EmptyState icon={MdPerson} title="No activity data" message="Click 'Load Log' to view driver trips." />
+            )}
+          </TabPanel>
+
+          {/* ── Audit Logs ──────────────────────────────────────────────── */}
+          <TabPanel p={0}>
+             <Flex justify="flex-end" mb={4}>
+              <Button size="sm" colorScheme="blue" leftIcon={<Icon as={MdRefresh} />} onClick={loadAuditLogs}>Refresh Logs</Button>
+            </Flex>
+            {auditLoading ? <LoadingState /> : (
+              <Card p={0}>
+                <Box overflowX="auto">
+                  <Table size="sm">
+                    <Thead>
+                      <Tr>
+                        <Th>Timestamp</Th>
+                        <Th>User</Th>
+                        <Th>Action</Th>
+                        <Th>Table</Th>
+                        <Th>Details</Th>
+                      </Tr>
+                    </Thead>
+                    <Tbody>
+                      {auditLogs.map(log => (
+                        <Tr key={log.id} fontSize="xs">
+                          <Td color="gray.500">{log.timestamp}</Td>
+                          <Td fontWeight="bold">{log.user_name}</Td>
+                          <Td><Badge colorScheme={log.action === 'DELETE' ? 'red' : 'orange'}>{log.action}</Badge></Td>
+                          <Td>{log.table_name}</Td>
+                          <Td maxW="400px" overflow="hidden" textOverflow="ellipsis" whiteSpace="nowrap" title={log.details}>{log.details}</Td>
+                        </Tr>
+                      ))}
+                    </Tbody>
+                  </Table>
+                </Box>
+              </Card>
             )}
           </TabPanel>
         </TabPanels>

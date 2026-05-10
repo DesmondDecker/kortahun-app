@@ -186,11 +186,11 @@ export default function SettingsPage() {
                       <Input value={companyForm.currency || ''} onChange={e => hcc('currency', e.target.value)} placeholder="e.g. SLE" />
                     </FormControl>
                     <FormControl>
-                      <FormLabel fontSize="sm">Water Price / Litre</FormLabel>
+                      <FormLabel fontSize="sm">Water Price / Trip</FormLabel>
                       <Input type="number" value={companyForm.water_unit_price || ''} onChange={e => hcc('water_unit_price', e.target.value)} />
                     </FormControl>
                     <FormControl>
-                      <FormLabel fontSize="sm">Sewage Price / Litre</FormLabel>
+                      <FormLabel fontSize="sm">Sewage Price / Trip</FormLabel>
                       <Input type="number" value={companyForm.sewage_unit_price || ''} onChange={e => hcc('sewage_unit_price', e.target.value)} />
                     </FormControl>
                   </Grid>
@@ -223,8 +223,8 @@ export default function SettingsPage() {
                     {[
                       ['Company', settings.company_name],
                       ['Currency', settings.currency],
-                      ['Water Price', `${settings.currency} ${settings.water_unit_price}/L`],
-                      ['Sewage Price', `${settings.currency} ${settings.sewage_unit_price}/L`],
+                      ['Water Price', `${settings.currency} ${settings.water_unit_price}/Trip`],
+                      ['Sewage Price', `${settings.currency} ${settings.sewage_unit_price}/Trip`],
                     ].map(([label, value]) => (
                       <HStack key={label} justify="space-between" py={1} borderBottom="1px solid" borderColor="gray.50">
                         <Text fontSize="xs" color="gray.500">{label}</Text>

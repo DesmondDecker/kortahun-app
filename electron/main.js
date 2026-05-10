@@ -1,7 +1,7 @@
 'use strict';
-const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron');
-const path = require('path');
-const fs   = require('fs');
+const { app, BrowserWindow, ipcMain, dialog, shell, session } = require('electron');
+const path = require('path'); //
+const fs   = require('fs'); //
 
 const isDev = !!process.env.ELECTRON_START_URL;
 
@@ -30,6 +30,44 @@ function initDB() {
   db.pragma('foreign_keys = ON');
   createSchema();
   seedDefaults();
+  
+  // Migration: Ensure number_of_trips exists for users with older databases
+  try {
+    db.prepare("ALTER TABLE deliveries ADD COLUMN number_of_trips INTEGER DEFAULT 1").run();
+    console.log('[DB] Migration: Added number_of_trips to deliveries');
+  } catch (e) {
+    // Column already exists, safe to ignore
+  }
+
+  // Migration: Recalculate historical totals for New Leone (Price * Trips)
+  const migrationKey = 'delivery_calc_migrated_v2';
+  const isMigrated = db.prepare(`SELECT value FROM settings WHERE key=?`).get(migrationKey);
+
+  if (!isMigrated) {
+    console.log('[DB] Running migration: Updating historical totals to Price * Trips...');
+    const allDeliveries = db.prepare(`SELECT id, customer_id, unit_price, number_of_trips, cash_received, outstanding_balance FROM deliveries`).all();
+
+    db.transaction(() => {
+      for (const d of allDeliveries) {
+        const oldOutstanding = d.outstanding_balance;
+        const newTotal = Math.round((d.unit_price * d.number_of_trips) * 100) / 100;
+        const newOutstanding = Math.max(0, newTotal - d.cash_received);
+        const status = newOutstanding <= 0 ? 'Paid' : d.cash_received > 0 ? 'Partial' : 'Unpaid';
+
+        db.prepare(`UPDATE deliveries SET total_amount=?, outstanding_balance=?, payment_status=? WHERE id=?`)
+          .run(newTotal, newOutstanding, status, d.id);
+
+        const diff = newOutstanding - oldOutstanding;
+        if (diff !== 0) {
+          db.prepare(`UPDATE customers SET outstanding_balance = outstanding_balance + ? WHERE id=?`)
+            .run(diff, d.customer_id);
+        }
+      }
+      db.prepare(`INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)`).run(migrationKey, 'true');
+      console.log('[DB] Migration: Historical data recalculated.');
+    })();
+  }
+
   console.log('[DB] Initialized at:', dbPath);
 }
 
@@ -99,6 +137,7 @@ function createSchema() {
       driver_id           INTEGER,
       service_type        TEXT NOT NULL DEFAULT 'Water Supply',
       quantity_litres     INTEGER DEFAULT 0,
+      number_of_trips     INTEGER DEFAULT 1,
       unit_price          REAL DEFAULT 0,
       total_amount        REAL DEFAULT 0,
       cash_received       REAL DEFAULT 0,
@@ -129,6 +168,16 @@ function createSchema() {
       FOREIGN KEY (delivery_id) REFERENCES deliveries(id)
     );
 
+    CREATE TABLE IF NOT EXISTS audit_logs (
+      id          INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_name   TEXT,
+      action      TEXT,
+      table_name  TEXT,
+      record_id   INTEGER,
+      details     TEXT,
+      timestamp   TEXT DEFAULT (datetime('now'))
+    );
+
     CREATE INDEX IF NOT EXISTS idx_deliveries_date     ON deliveries(delivery_date);
     CREATE INDEX IF NOT EXISTS idx_deliveries_customer ON deliveries(customer_id);
     CREATE INDEX IF NOT EXISTS idx_payments_date       ON payments(payment_date);
@@ -153,8 +202,8 @@ function seedDefaults() {
     ['company_phone',     '+232 76 000 000'],
     ['company_email',     'info@kortahun.com'],
     ['currency',          'SLE'],
-    ['water_unit_price',  '150'],
-    ['sewage_unit_price', '200'],
+    ['water_unit_price',  '1700.00'],
+    ['sewage_unit_price', '2000.00'],
     ['export_directory',  exportsBase],
   ].forEach(([k, v]) => ins.run(k, v));
 
@@ -162,6 +211,16 @@ function seedDefaults() {
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
+function logAction(userName, action, tableName, recordId, details) {
+  try {
+    // Ensure details is never undefined, which causes "Too few parameter values"
+    db.prepare(`INSERT INTO audit_logs (user_name, action, table_name, record_id, details) VALUES (?,?,?,?,?)`)
+      .run(userName || 'System', action || 'Unknown', tableName || 'N/A', recordId || 0, JSON.stringify(details || {}));
+  } catch (e) {
+    console.error('[LOG ERROR]', e);
+  }
+}
+
 function getSettings() {
   const rows = db.prepare(`SELECT key,value FROM settings`).all();
   const s = {};
@@ -181,16 +240,18 @@ function nextPaymentRef() {
   return `PAY-${String(count + 1).padStart(4, '0')}`;
 }
 
-function createExportFolder(customerName, accountNumber, deliveryDate) {
+function createExportFolder(customerName, accountNumber) {
   const s    = getSettings();
   const base = s.export_directory || exportsBase;
-  const safe = customerName.replace(/[^a-zA-Z0-9]/g, '_');
-  const folder = path.join(base, `${safe}_${accountNumber}_${deliveryDate}`);
-  ['DeliveryNotes', 'Bills', 'CSV'].forEach(sub => {
-    const p = path.join(folder, sub);
+  const safeName = customerName.replace(/[^a-zA-Z0-9]/g, '_');
+  
+  const clientFolder = path.join(base, `${safeName}_${accountNumber}`);
+
+  ['DeliveryNotes', 'Bills', 'CSV', 'Compiled'].forEach(sub => {
+    const p = path.join(clientFolder, sub);
     if (!fs.existsSync(p)) fs.mkdirSync(p, { recursive: true });
   });
-  return folder;
+  return clientFolder;
 }
 
 // ── DOCX Delivery Note ────────────────────────────────────────────────────────
@@ -421,11 +482,7 @@ async function generateAllFiles(deliveryId) {
   if (!delivery) return { success: false, error: 'Delivery not found' };
   const customer   = db.prepare(`SELECT * FROM customers WHERE id=?`).get(delivery.customer_id);
   const folderPath = delivery.export_folder ||
-    createExportFolder(customer.full_name, customer.account_number, delivery.delivery_date);
-  ['DeliveryNotes', 'Bills', 'CSV'].forEach(sub => {
-    const p = path.join(folderPath, sub);
-    if (!fs.existsSync(p)) fs.mkdirSync(p, { recursive: true });
-  });
+    createExportFolder(customer.full_name, customer.account_number);
   let docxPath = null, pdfPath = null, csvPath = null;
   try { docxPath = await generateDeliveryNote(delivery, folderPath); } catch (e) { console.error('[DOCX]', e.message); }
   try { pdfPath  = await generatePDFBill(delivery, folderPath);      } catch (e) { console.error('[PDF]',  e.message); }
@@ -433,55 +490,178 @@ async function generateAllFiles(deliveryId) {
   return { folderPath, docxPath, pdfPath, csvPath };
 }
 
+// ── Compiled Documents ────────────────────────────────────────────────────────
+async function generateCompiledFiles(ids, userName) {
+  const placeholders = ids.map(() => '?').join(',');
+  const deliveries = db.prepare(`SELECT d.*, c.full_name, c.account_number, c.phone, c.address FROM deliveries d JOIN customers c ON d.customer_id=c.id WHERE d.id IN (${placeholders}) ORDER BY d.delivery_date ASC`).all(...ids);
+  
+  if (!deliveries.length) return { success: false, error: 'No deliveries found' };
+  
+  const customer = deliveries[0];
+  const s = getSettings();
+  const base = s.export_directory || exportsBase;
+  const folder = createExportFolder(customer.full_name, customer.account_number);
+  const currency = s.currency || 'SLE';
+  const fmt = (n) => `${currency} ${Number(n || 0).toLocaleString(undefined, { minimumFractionDigits: 0, maximumFractionDigits: 2 })}`;
+
+  // DOCX Generation
+  const { Document, Packer, Paragraph, Table, TableRow, TableCell, TextRun, AlignmentType, WidthType, BorderStyle } = require('docx');
+  const bStyle = { style: BorderStyle.SINGLE, size: 1, color: 'CCCCCC' };
+  const mkCell = (text, bold = false) => new TableCell({
+    children: [new Paragraph({ children: [new TextRun({ text: String(text ?? ''), bold, size: 20 })] })],
+    borders: { top: bStyle, bottom: bStyle, left: bStyle, right: bStyle },
+    margins: { top: 40, bottom: 40, left: 80, right: 80 }
+  });
+
+  const doc = new Document({
+    sections: [{
+      children: [
+        new Paragraph({ alignment: AlignmentType.CENTER, children: [new TextRun({ text: s.company_name, bold: true, size: 32 })] }),
+        new Paragraph({ alignment: AlignmentType.CENTER, text: 'COMPILED DELIVERY SUMMARY' }),
+        new Paragraph({ text: '' }),
+        new Paragraph({ children: [new TextRun({ text: `Customer: ${customer.full_name} (${customer.account_number})`, bold: true })] }),
+        new Paragraph({ text: '' }),
+        new Table({
+          width: { size: 100, type: WidthType.PERCENTAGE },
+          rows: [
+            new TableRow({ children: [mkCell('Date', true), mkCell('DN #', true), mkCell('Litres', true), mkCell('Trips', true), mkCell('Total', true), mkCell('Status', true)] }),
+            ...deliveries.map(d => new TableRow({
+              children: [mkCell(d.delivery_date), mkCell(d.delivery_number), mkCell((d.quantity_litres || 0).toLocaleString()), mkCell(d.number_of_trips || 1), mkCell(fmt(d.total_amount)), mkCell(d.payment_status)]
+            }))
+          ]
+        }),
+        new Paragraph({ text: '' }),
+        new Paragraph({ alignment: AlignmentType.RIGHT, children: [new TextRun({ text: `Combined Total: ${fmt(deliveries.reduce((s,d)=>s+d.total_amount,0))}`, bold: true, size: 24 })] })
+      ]
+    }]
+  });
+  const docxPath = path.join(folder, 'Compiled', `Compiled_Note_${customer.account_number}_${Date.now()}.docx`);
+  fs.writeFileSync(docxPath, await Packer.toBuffer(doc));
+
+  // PDF Generation
+  const PDFDocument = require('pdfkit');
+  const pdfPath = path.join(folder, 'Compiled', `Compiled_Bill_${customer.account_number}_${Date.now()}.pdf`);
+  const pdfDoc = new PDFDocument({ margin: 50, size: 'A4' });
+  const stream = fs.createWriteStream(pdfPath);
+  pdfDoc.pipe(stream);
+
+  pdfDoc.rect(0, 0, pdfDoc.page.width, 80).fill('#1A56DB');
+  pdfDoc.fillColor('white').fontSize(20).font('Helvetica-Bold').text(s.company_name, 50, 30);
+  pdfDoc.fontSize(10).font('Helvetica').text('COMPILED INVOICE', 50, 55, { align: 'right', width: pdfDoc.page.width - 100 });
+
+  pdfDoc.fillColor('#333').fontSize(12).text(`Bill To: ${customer.full_name}`, 50, 110);
+  pdfDoc.fontSize(10).text(`Account: ${customer.account_number}`, 50, 125);
+
+  let y = 160;
+  pdfDoc.rect(50, y, 500, 20).fill('#1A56DB');
+  pdfDoc.fillColor('white').text('DATE', 60, y+5).text('DN NUMBER', 140, y+5).text('LITRES', 230, y+5).text('TRIPS', 320, y+5).text('AMOUNT', 450, y+5);
+  
+  y += 20;
+  deliveries.forEach((d, i) => {
+    if (i % 2 === 0) pdfDoc.rect(50, y, 500, 20).fill('#F8FAFC');
+    pdfDoc.fillColor('#333').text(d.delivery_date, 60, y+5).text(d.delivery_number, 140, y+5).text((d.quantity_litres || 0).toLocaleString(), 230, y+5).text(String(d.number_of_trips), 320, y+5).text(fmt(d.total_amount), 450, y+5);
+    y += 20;
+  });
+
+  const totalAmt = deliveries.reduce((s, d) => s + d.total_amount, 0);
+  const totalPaid = deliveries.reduce((s, d) => s + d.cash_received, 0);
+  const totalDue = totalAmt - totalPaid;
+
+  y += 10;
+  pdfDoc.moveTo(350, y).lineTo(550, y).stroke('#EEE');
+  y += 15;
+  pdfDoc.font('Helvetica').text('Combined Total:', 350, y).text(fmt(totalAmt), 450, y);
+  y += 15;
+  pdfDoc.text('Total Received:', 350, y).text(fmt(totalPaid), 450, y);
+  y += 15;
+  pdfDoc.fillColor('red').font('Helvetica-Bold').text('Total Outstanding:', 350, y).text(fmt(totalDue), 450, y);
+
+  pdfDoc.end();
+  await new Promise(r => stream.on('finish', r));
+  logAction(userName, 'GENERATE_COMPILED', 'deliveries', null, { count: ids.length, total: totalAmt });
+  
+  return { success: true, folderPath: folder, docxPath, pdfPath };
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // IPC HANDLERS
 // ═══════════════════════════════════════════════════════════════════════════
 
 // AUTH
-ipcMain.handle('auth:login', (_, { email, password }) => {
-  const user = db.prepare(`SELECT id,name,email,role,status FROM users WHERE email=? AND password=? AND status='active'`).get(email, password);
-  if (!user) return { success: false, error: 'Invalid email or password' };
-  return { success: true, user };
-});
+ipcMain.handle('auth:login', (_, { email, password }) => { //
+  try { //
+    const user = db.prepare(`SELECT id,name,email,role,status FROM users WHERE email=? AND password=? AND status='active'`).get(email, password); //
+    if (!user) return { success: false, error: 'Invalid email or password' }; //
+    return { success: true, user }; //
+  } catch (e) { //
+    console.error('[auth:login]', e); //
+    return { success: false, error: e.message }; //
+  } //
+}); //
 
-ipcMain.handle('auth:changePassword', (_, { userId, oldPw, newPw }) => {
-  const u = db.prepare(`SELECT id FROM users WHERE id=? AND password=?`).get(userId, oldPw);
-  if (!u) return { success: false, error: 'Current password is incorrect' };
-  db.prepare(`UPDATE users SET password=? WHERE id=?`).run(newPw, userId);
-  return { success: true };
+ipcMain.handle('auth:changePassword', (_, { userId, oldPw, newPw }) => { //
+  try { //
+    if (!userId || !oldPw || !newPw) return { success: false, error: 'Missing required fields' }; //
+    const u = db.prepare(`SELECT id FROM users WHERE id=? AND password=?`).get(userId, oldPw); //
+    if (!u) return { success: false, error: 'Current password is incorrect' }; //
+    db.prepare(`UPDATE users SET password=? WHERE id=?`).run(newPw, userId); //
+    return { success: true }; //
+  } catch (e) { //
+    console.error('[auth:changePassword]', e); //
+    return { success: false, error: e.message }; //
+  } //
 });
 
 // SETTINGS
-ipcMain.handle('settings:getAll', () => getSettings());
+ipcMain.handle('settings:getAll', () => { //
+  try { return getSettings(); } //
+  catch (e) { console.error('[settings:getAll]', e); return { success: false, error: e.message }; } //
+}); //
 
-ipcMain.handle('settings:set', (_, { key, value }) => {
-  db.prepare(`INSERT OR REPLACE INTO settings (key,value) VALUES (?,?)`).run(key, value);
-  return { success: true };
+ipcMain.handle('settings:set', (_, { key, value }) => { //
+  try { //
+    if (!key || value === undefined) return { success: false, error: 'Missing key or value' }; //
+    db.prepare(`INSERT OR REPLACE INTO settings (key,value) VALUES (?,?)`).run(key, value); //
+    return { success: true }; //
+  } catch (e) { //
+    console.error('[settings:set]', e); //
+    return { success: false, error: e.message }; //
+  } //
 });
 
 ipcMain.handle('settings:setBulk', (_, data) => {
-  const upsert = db.prepare(`INSERT OR REPLACE INTO settings (key,value) VALUES (?,?)`);
-  const tx = db.transaction((d) => { Object.entries(d).forEach(([k, v]) => upsert.run(k, v)); });
-  tx(data);
-  return { success: true };
+  try {
+    const upsert = db.prepare(`INSERT OR REPLACE INTO settings (key,value) VALUES (?,?)`);
+    const tx = db.transaction((d) => { Object.entries(d).forEach(([k, v]) => upsert.run(k, v)); });
+    tx(data);
+    return { success: true };
+  } catch (e) {
+    console.error('[settings:setBulk]', e);
+    return { success: false, error: e.message };
+  }
 });
 
 // DASHBOARD
-ipcMain.handle('dashboard:stats', () => {
-  const today = new Date().toISOString().split('T')[0];
-  return {
-    totalCustomers:      db.prepare(`SELECT COUNT(*) c FROM customers WHERE status='Active'`).get().c,
-    deliveriesToday:     db.prepare(`SELECT COUNT(*) c FROM deliveries WHERE delivery_date=?`).get(today).c,
-    cashCollectedToday:  db.prepare(`SELECT COALESCE(SUM(amount_paid),0) s FROM payments WHERE payment_date=?`).get(today).s,
-    outstandingPayments: db.prepare(`SELECT COALESCE(SUM(outstanding_balance),0) s FROM deliveries`).get().s,
-    activeVehicles:      db.prepare(`SELECT COUNT(*) c FROM vehicles WHERE status='Active'`).get().c,
-    activeDrivers:       db.prepare(`SELECT COUNT(*) c FROM drivers WHERE status='Available' OR status='On Delivery'`).get().c,
-    recentDeliveries:    db.prepare(`SELECT d.*, c.full_name, c.account_number, v.vehicle_number, dr.full_name as driver_name FROM deliveries d LEFT JOIN customers c ON d.customer_id=c.id LEFT JOIN vehicles v ON d.vehicle_id=v.id LEFT JOIN drivers dr ON d.driver_id=dr.id ORDER BY d.created_at DESC LIMIT 8`).all(),
-    recentPayments:      db.prepare(`SELECT p.*, c.full_name, c.account_number FROM payments p LEFT JOIN customers c ON p.customer_id=c.id ORDER BY p.created_at DESC LIMIT 8`).all(),
-    deliveryChart:       db.prepare(`SELECT delivery_date, COUNT(*) as count, SUM(total_amount) as revenue FROM deliveries WHERE delivery_date >= date('now','-7 days') GROUP BY delivery_date ORDER BY delivery_date`).all(),
-    deliveryByService:   db.prepare(`SELECT service_type, COUNT(*) as count, SUM(total_amount) as total FROM deliveries GROUP BY service_type`).all(),
-    paymentByMethod:     db.prepare(`SELECT payment_method, COUNT(*) as count, SUM(amount_paid) as total FROM payments GROUP BY payment_method`).all(),
-  };
+ipcMain.handle('dashboard:stats', () => { //
+  try { //
+    const today = new Date().toISOString().split('T')[0]; //
+    return { //
+      totalCustomers:      db.prepare(`SELECT COUNT(*) c FROM customers WHERE status='Active'`).get().c, //
+      deliveriesToday:     db.prepare(`SELECT COUNT(*) c FROM deliveries WHERE delivery_date=?`).get(today).c, //
+      cashCollectedToday:  db.prepare(`SELECT COALESCE(SUM(amount_paid),0) s FROM payments WHERE payment_date=?`).get(today).s, //
+      outstandingPayments: db.prepare(`SELECT COALESCE(SUM(outstanding_balance),0) s FROM deliveries`).get().s, //
+      activeVehicles:      db.prepare(`SELECT COUNT(*) c FROM vehicles WHERE status='Active'`).get().c, //
+      activeDrivers:       db.prepare(`SELECT COUNT(*) c FROM drivers WHERE status='Available' OR status='On Delivery'`).get().c, //
+      recentDeliveries:    db.prepare(`SELECT d.*, c.full_name, c.account_number, v.vehicle_number, dr.full_name as driver_name FROM deliveries d LEFT JOIN customers c ON d.customer_id=c.id LEFT JOIN vehicles v ON d.vehicle_id=v.id LEFT JOIN drivers dr ON d.driver_id=dr.id ORDER BY d.created_at DESC LIMIT 8`).all(), //
+      recentPayments:      db.prepare(`SELECT p.*, c.full_name, c.account_number FROM payments p LEFT JOIN customers c ON p.customer_id=c.id ORDER BY p.created_at DESC LIMIT 8`).all(), //
+      deliveryChart:       db.prepare(`SELECT delivery_date, COUNT(*) as count, SUM(total_amount) as revenue FROM deliveries WHERE delivery_date >= date('now','-7 days') GROUP BY delivery_date ORDER BY delivery_date`).all(), //
+      deliveryByService:   db.prepare(`SELECT service_type, COUNT(*) as count, SUM(total_amount) as total FROM deliveries GROUP BY service_type`).all(), //
+      paymentByMethod:     db.prepare(`SELECT payment_method, COUNT(*) as count, SUM(amount_paid) as total FROM payments GROUP BY payment_method`).all(), //
+    }; //
+  } catch (e) { //
+    console.error('[dashboard:stats]', e); //
+    return { success: false, error: e.message }; //
+  } //
 });
 
 // CUSTOMERS
@@ -493,18 +673,35 @@ ipcMain.handle('customers:getAll', (_, filters = {}) => {
     const like = `%${filters.search}%`;
     p.push(like, like, like, like);
   }
-  if (filters.status)        { q += ` AND status=?`;        p.push(filters.status); }
+  if (filters.status) {
+    q += ` AND status=?`;
+    p.push(filters.status);
+  } else {
+    q += ` AND status != 'Deleted'`;
+  }
   if (filters.service_type)  { q += ` AND service_type=?`;  p.push(filters.service_type); }
-  if (filters.customer_type) { q += ` AND customer_type=?`; p.push(filters.customer_type); }
-  return db.prepare(q + ` ORDER BY created_at DESC`).all(...p);
+  if (filters.customer_type) { q += ` AND customer_type=?`; p.push(filters.customer_type); } //
+  try { //
+    return db.prepare(q + ` ORDER BY created_at DESC`).all(...p); //
+  } catch (e) { //
+    console.error('[customers:getAll]', e); //
+    return { success: false, error: e.message }; //
+  } //
 });
 
+//
 ipcMain.handle('customers:getById', (_, id) => {
-  const c = db.prepare(`SELECT * FROM customers WHERE id=?`).get(id);
-  if (!c) return null;
-  const deliveries = db.prepare(`SELECT d.*, v.vehicle_number, dr.full_name as driver_name FROM deliveries d LEFT JOIN vehicles v ON d.vehicle_id=v.id LEFT JOIN drivers dr ON d.driver_id=dr.id WHERE d.customer_id=? ORDER BY d.delivery_date DESC`).all(id);
-  const payments   = db.prepare(`SELECT * FROM payments WHERE customer_id=? ORDER BY payment_date DESC`).all(id);
-  return { ...c, deliveries, payments };
+  try {
+    if (!id) return null;
+    const c = db.prepare(`SELECT * FROM customers WHERE id=?`).get(id);
+    if (!c) return null;
+    const deliveries = db.prepare(`SELECT d.*, v.vehicle_number, dr.full_name as driver_name FROM deliveries d LEFT JOIN vehicles v ON d.vehicle_id=v.id LEFT JOIN drivers dr ON d.driver_id=dr.id WHERE d.customer_id=? ORDER BY d.delivery_date DESC`).all(id);
+    const payments   = db.prepare(`SELECT * FROM payments WHERE customer_id=? ORDER BY payment_date DESC`).all(id);
+    return { ...c, deliveries, payments };
+  } catch (e) {
+    console.error('[customers:getById]', e);
+    return { success: false, error: e.message };
+  }
 });
 
 ipcMain.handle('customers:create', (_, data) => {
@@ -528,16 +725,53 @@ ipcMain.handle('customers:create', (_, data) => {
 });
 
 ipcMain.handle('customers:update', (_, { id, ...data }) => {
-  const allowed = ['full_name','phone','address','area','customer_type','service_type','outstanding_balance','payment_preference','notes','status'];
-  const f = {}; allowed.forEach(k => { if (data[k] !== undefined) f[k] = data[k]; });
-  if (!Object.keys(f).length) return { success: false, error: 'Nothing to update' };
-  db.prepare(`UPDATE customers SET ${Object.keys(f).map(k=>`${k}=?`).join(',')} WHERE id=?`).run(...Object.values(f), id);
-  return { success: true };
+  try { //
+    if (!id) return { success: false, error: 'Customer ID is required' }; //
+    const allowed = ['full_name','phone','address','area','customer_type','service_type','outstanding_balance','payment_preference','notes','status']; //
+    const f = {}; allowed.forEach(k => { if (data[k] !== undefined) f[k] = data[k]; }); //
+    if (!Object.keys(f).length) return { success: false, error: 'Nothing to update' }; //
+    db.prepare(`UPDATE customers SET ${Object.keys(f).map(k=>`${k}=?`).join(',')} WHERE id=?`).run(...Object.values(f), id); //
+    return { success: true }; //
+  } catch (e) { //
+    console.error('[customers:update]', e); //
+    return { success: false, error: e.message }; //
+  } //
 });
 
-ipcMain.handle('customers:delete', (_, id) => {
-  db.prepare(`DELETE FROM customers WHERE id=?`).run(id);
-  return { success: true };
+ipcMain.handle('customers:delete', (_, data) => {
+  // Hard extract ID and ensure it's a valid number/input
+  const id = data && typeof data === 'object' ? data.id : data;
+  const userName = data.user_name || 'System';
+  
+  try {
+    if (!id) return { success: false, error: 'Customer ID is required' };
+    
+    const customer = db.prepare(`SELECT * FROM customers WHERE id=?`).get(Number(id));
+    if (!customer) return { success: false, error: 'Customer not found' };
+
+    if (customer.status === 'Deleted') {
+      // Hard delete: permanently remove if already in bin
+      const hardDeleteTx = db.transaction((cid) => {
+        db.prepare(`DELETE FROM payments WHERE customer_id=?`).run(cid);
+        db.prepare(`DELETE FROM deliveries WHERE customer_id=?`).run(cid);
+        db.prepare(`DELETE FROM customers WHERE id=?`).run(cid);
+      });
+      hardDeleteTx(id);
+      logAction(userName, 'HARD_DELETE', 'customers', id, customer);
+    } else {
+      // Soft delete: move to bin
+      const softDeleteTx = db.transaction((cid) => {
+        db.prepare(`UPDATE customers SET status='Deleted' WHERE id=?`).run(cid);
+      });
+      softDeleteTx(Number(id));
+      logAction(userName, 'ARCHIVE', 'customers', id, customer);
+    }
+
+    return { success: true };
+  } catch (e) {
+    console.error('[customers:delete]', e);
+    return { success: false, error: e.message };
+  }
 });
 
 // VEHICLES
@@ -546,7 +780,11 @@ ipcMain.handle('vehicles:getAll', (_, filters = {}) => {
   const p = [];
   if (filters.search) { q += ` AND (v.vehicle_number LIKE ? OR v.vehicle_type LIKE ?)`; const l=`%${filters.search}%`; p.push(l,l); }
   if (filters.status) { q += ` AND v.status=?`; p.push(filters.status); }
-  return db.prepare(q + ` ORDER BY v.created_at DESC`).all(...p);
+  try { //
+    return db.prepare(q + ` ORDER BY v.created_at DESC`).all(...p); //
+  } catch (e) { //
+    console.error('[vehicles:getAll]', e); return { success: false, error: e.message }; //
+  } //
 });
 
 ipcMain.handle('vehicles:create', (_, data) => {
@@ -561,17 +799,30 @@ ipcMain.handle('vehicles:create', (_, data) => {
 });
 
 ipcMain.handle('vehicles:update', (_, { id, ...data }) => {
-  const allowed = ['vehicle_number','vehicle_type','capacity_litres','fuel_type','assigned_driver_id','status','notes'];
-  const f = {}; allowed.forEach(k => { if (data[k] !== undefined) f[k] = data[k]; });
-  if (!Object.keys(f).length) return { success: false, error: 'Nothing to update' };
-  db.prepare(`UPDATE vehicles SET ${Object.keys(f).map(k=>`${k}=?`).join(',')} WHERE id=?`).run(...Object.values(f), id);
-  return { success: true };
+  try { //
+    if (!id) return { success: false, error: 'Vehicle ID is required' }; //
+    const allowed = ['vehicle_number','vehicle_type','capacity_litres','fuel_type','assigned_driver_id','status','notes']; //
+    const f = {}; allowed.forEach(k => { if (data[k] !== undefined) f[k] = data[k]; }); //
+    if (!Object.keys(f).length) return { success: false, error: 'Nothing to update' }; //
+    db.prepare(`UPDATE vehicles SET ${Object.keys(f).map(k=>`${k}=?`).join(',')} WHERE id=?`).run(...Object.values(f), id); //
+    return { success: true }; //
+  } catch (e) { //
+    console.error('[vehicles:update]', e); //
+    return { success: false, error: e.message }; //
+  } //
 });
 
-ipcMain.handle('vehicles:delete', (_, id) => {
-  db.prepare(`DELETE FROM vehicles WHERE id=?`).run(id);
-  return { success: true };
-});
+ipcMain.handle('vehicles:delete', (_, id) => { //
+  try { //
+    if (!id) return { success: false, error: 'Vehicle ID is required' }; //
+    db.prepare(`UPDATE drivers SET assigned_vehicle_id=NULL WHERE assigned_vehicle_id=?`).run(id); // Clear assigned vehicle from drivers //
+    db.prepare(`DELETE FROM vehicles WHERE id=?`).run(id); //
+    return { success: true }; //
+  } catch (e) { //
+    console.error('[vehicles:delete]', e); //
+    return { success: false, error: e.message }; //
+  } //
+}); //
 
 // DRIVERS
 ipcMain.handle('drivers:getAll', (_, filters = {}) => {
@@ -579,7 +830,11 @@ ipcMain.handle('drivers:getAll', (_, filters = {}) => {
   const p = [];
   if (filters.search) { q += ` AND (d.full_name LIKE ? OR d.phone LIKE ? OR d.license_number LIKE ?)`; const l=`%${filters.search}%`; p.push(l,l,l); }
   if (filters.status) { q += ` AND d.status=?`; p.push(filters.status); }
-  return db.prepare(q + ` ORDER BY d.created_at DESC`).all(...p);
+  try { //
+    return db.prepare(q + ` ORDER BY d.created_at DESC`).all(...p); //
+  } catch (e) { //
+    console.error('[drivers:getAll]', e); return { success: false, error: e.message }; //
+  } //
 });
 
 ipcMain.handle('drivers:create', (_, data) => {
@@ -594,18 +849,31 @@ ipcMain.handle('drivers:create', (_, data) => {
 });
 
 ipcMain.handle('drivers:update', (_, { id, ...data }) => {
-  const allowed = ['full_name','phone','license_number','assigned_vehicle_id','status','notes'];
-  const f = {}; allowed.forEach(k => { if (data[k] !== undefined) f[k] = data[k]; });
-  if (!Object.keys(f).length) return { success: false, error: 'Nothing to update' };
-  db.prepare(`UPDATE drivers SET ${Object.keys(f).map(k=>`${k}=?`).join(',')} WHERE id=?`).run(...Object.values(f), id);
-  return { success: true };
-});
+  try { //
+    if (!id) return { success: false, error: 'Driver ID is required' }; //
+    const allowed = ['full_name','phone','license_number','assigned_vehicle_id','status','notes']; //
+    const f = {}; allowed.forEach(k => { if (data[k] !== undefined) f[k] = data[k]; }); //
+    if (!Object.keys(f).length) return { success: false, error: 'Nothing to update' }; //
+    db.prepare(`UPDATE drivers SET ${Object.keys(f).map(k=>`${k}=?`).join(',')} WHERE id=?`).run(...Object.values(f), id); //
+    return { success: true }; //
+  } catch (e) { //
+    console.error('[drivers:update]', e); //
+    return { success: false, error: e.message }; //
+  } //
+}); //
 
-ipcMain.handle('drivers:delete', (_, id) => {
-  db.prepare(`UPDATE vehicles SET assigned_driver_id=NULL WHERE assigned_driver_id=?`).run(id);
-  db.prepare(`DELETE FROM drivers WHERE id=?`).run(id);
-  return { success: true };
-});
+//
+ipcMain.handle('drivers:delete', (_, id) => { //
+  try { //
+    if (!id) return { success: false, error: 'Driver ID is required' }; //
+    db.prepare(`UPDATE vehicles SET assigned_driver_id=NULL WHERE assigned_driver_id=?`).run(id); //
+    db.prepare(`DELETE FROM drivers WHERE id=?`).run(id); //
+    return { success: true }; //
+  } catch (e) { //
+    console.error('[drivers:delete]', e); //
+    return { success: false, error: e.message }; //
+  } //
+}); //
 
 // DELIVERIES
 ipcMain.handle('deliveries:getAll', (_, filters = {}) => {
@@ -615,32 +883,45 @@ ipcMain.handle('deliveries:getAll', (_, filters = {}) => {
   if (filters.payment_status) { q += ` AND d.payment_status=?`;   p.push(filters.payment_status); }
   if (filters.service_type)   { q += ` AND d.service_type=?`;     p.push(filters.service_type); }
   if (filters.date_from)      { q += ` AND d.delivery_date>=?`;   p.push(filters.date_from); }
-  if (filters.date_to)        { q += ` AND d.delivery_date<=?`;   p.push(filters.date_to); }
-  if (filters.customer_id)    { q += ` AND d.customer_id=?`;      p.push(filters.customer_id); }
-  return db.prepare(q + ` ORDER BY d.created_at DESC`).all(...p);
+  if (filters.date_to)        { q += ` AND d.delivery_date<=?`;   p.push(filters.date_to); } //
+  if (filters.customer_id)    { q += ` AND d.customer_id=?`;      p.push(filters.customer_id); } //
+  try { //
+    return db.prepare(q + ` ORDER BY d.created_at DESC`).all(...p); //
+  } catch (e) { //
+    console.error('[deliveries:getAll]', e); //
+    return { success: false, error: e.message }; //
+  } //
 });
 
+//
 ipcMain.handle('deliveries:getById', (_, id) => {
-  return db.prepare(`SELECT d.*, c.full_name, c.account_number, c.phone as customer_phone, c.address as customer_address, v.vehicle_number, dr.full_name as driver_name, dr.phone as driver_phone FROM deliveries d LEFT JOIN customers c ON d.customer_id=c.id LEFT JOIN vehicles v ON d.vehicle_id=v.id LEFT JOIN drivers dr ON d.driver_id=dr.id WHERE d.id=?`).get(id) || null;
+  try {
+    if (!id) return null;
+    const delivery = db.prepare(`SELECT d.*, c.full_name, c.account_number, c.phone as customer_phone, c.address as customer_address, v.vehicle_number, dr.full_name as driver_name, dr.phone as driver_phone FROM deliveries d LEFT JOIN customers c ON d.customer_id=c.id LEFT JOIN vehicles v ON d.vehicle_id=v.id LEFT JOIN drivers dr ON d.driver_id=dr.id WHERE d.id=?`).get(id);
+    if (!delivery) return null;
+    const payments = db.prepare(`SELECT * FROM payments WHERE delivery_id=? ORDER BY created_at DESC`).all(id);
+    return { ...delivery, payments };
+  } catch (e) { console.error('[deliveries:getById]', e); return { success: false, error: e.message }; }
 });
 
 ipcMain.handle('deliveries:create', async (_, data) => {
   try {
     const delivery_number     = nextDeliveryNumber();
     const qty                 = Number(data.quantity_litres) || 0;
+    const trips               = Number(data.number_of_trips) || 1;
     const price               = Number(data.unit_price)      || 0;
-    const total_amount        = qty * price;
+    const total_amount        = Math.round((price * trips) * 100) / 100; // SLE: Price * Trips
     const cash_received       = Number(data.cash_received)   || 0;
     const outstanding_balance = Math.max(0, total_amount - cash_received);
     const payment_status      = outstanding_balance <= 0 ? 'Paid' : cash_received > 0 ? 'Partial' : 'Unpaid';
     const delivery_date       = data.delivery_date || new Date().toISOString().split('T')[0];
 
-    const r = db.prepare(`INSERT INTO deliveries (delivery_number,customer_id,vehicle_id,driver_id,service_type,quantity_litres,unit_price,total_amount,cash_received,outstanding_balance,delivery_location,payment_status,notes,delivery_date) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+    const r = db.prepare(`INSERT INTO deliveries (delivery_number,customer_id,vehicle_id,driver_id,service_type,quantity_litres,number_of_trips,unit_price,total_amount,cash_received,outstanding_balance,delivery_location,payment_status,notes,delivery_date) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
       delivery_number, Number(data.customer_id),
       data.vehicle_id ? Number(data.vehicle_id) : null,
       data.driver_id  ? Number(data.driver_id)  : null,
       data.service_type || 'Water Supply',
-      qty, price, total_amount, cash_received, outstanding_balance,
+      qty, Number(data.number_of_trips) || 1, price, total_amount, cash_received, outstanding_balance,
       data.delivery_location || '', payment_status, data.notes || '', delivery_date,
     );
     const deliveryId = r.lastInsertRowid;
@@ -649,16 +930,18 @@ ipcMain.handle('deliveries:create', async (_, data) => {
     db.prepare(`UPDATE customers SET outstanding_balance = outstanding_balance + ? WHERE id=?`).run(outstanding_balance, Number(data.customer_id));
 
     // Auto-record payment if cash received
+    const userName = data.received_by || 'System';
     if (cash_received > 0) {
       db.prepare(`INSERT INTO payments (payment_ref,customer_id,delivery_id,amount_paid,payment_method,received_by,payment_date) VALUES (?,?,?,?,?,?,?)`).run(
         nextPaymentRef(), Number(data.customer_id), deliveryId, cash_received,
-        data.payment_method || 'Cash', data.received_by || 'System', delivery_date,
+        data.payment_method || 'Cash', userName, delivery_date,
       );
+      logAction(userName, 'CREATE', 'payments', deliveryId, { amount: cash_received, auto: true });
     }
 
     // Generate export folder + documents
     const customer   = db.prepare(`SELECT * FROM customers WHERE id=?`).get(Number(data.customer_id));
-    const folderPath = createExportFolder(customer.full_name, customer.account_number, delivery_date);
+    const folderPath = createExportFolder(customer.full_name, customer.account_number);
     db.prepare(`UPDATE deliveries SET export_folder=? WHERE id=?`).run(folderPath, deliveryId);
 
     const delivery = db.prepare(`SELECT * FROM deliveries WHERE id=?`).get(deliveryId);
@@ -667,6 +950,7 @@ ipcMain.handle('deliveries:create', async (_, data) => {
     try { pdfPath  = await generatePDFBill(delivery, folderPath);      } catch (e) { console.error('[PDF]',  e.message); }
     try { csvPath  = generateCSV(delivery, folderPath);                } catch (e) { console.error('[CSV]',  e.message); }
 
+    logAction(userName, 'CREATE', 'deliveries', deliveryId, { delivery_number, total_amount });
     return { success: true, id: deliveryId, delivery_number, folderPath, docxPath, pdfPath, csvPath };
   } catch (e) {
     console.error('[deliveries:create]', e);
@@ -675,42 +959,57 @@ ipcMain.handle('deliveries:create', async (_, data) => {
 });
 
 ipcMain.handle('deliveries:update', async (_, { id, ...data }) => {
-  const existing = db.prepare(`SELECT * FROM deliveries WHERE id=?`).get(id);
-  if (!existing) return { success: false, error: 'Delivery not found' };
-  const qty       = Number(data.quantity_litres ?? existing.quantity_litres);
-  const price     = Number(data.unit_price      ?? existing.unit_price);
-  const totalAmt  = qty * price;
-  const cashRec   = Number(data.cash_received   ?? existing.cash_received);
-  const outstanding = Math.max(0, totalAmt - cashRec);
-  const payStatus = outstanding <= 0 ? 'Paid' : cashRec > 0 ? 'Partial' : 'Unpaid';
-  db.prepare(`UPDATE deliveries SET customer_id=?,vehicle_id=?,driver_id=?,service_type=?,quantity_litres=?,unit_price=?,total_amount=?,cash_received=?,outstanding_balance=?,delivery_location=?,payment_status=?,notes=?,delivery_date=? WHERE id=?`).run(
-    data.customer_id ?? existing.customer_id,
-    data.vehicle_id  != null ? Number(data.vehicle_id) : existing.vehicle_id,
-    data.driver_id   != null ? Number(data.driver_id)  : existing.driver_id,
-    data.service_type       || existing.service_type,
-    qty, price, totalAmt, cashRec, outstanding,
-    data.delivery_location  ?? existing.delivery_location,
-    payStatus, data.notes   ?? existing.notes,
-    data.delivery_date      || existing.delivery_date, id,
-  );
-  const diff = outstanding - existing.outstanding_balance;
-  if (diff !== 0) db.prepare(`UPDATE customers SET outstanding_balance = outstanding_balance + ? WHERE id=?`).run(diff, data.customer_id ?? existing.customer_id);
-  return { success: true };
+  try { //
+    if (!id) return { success: false, error: 'Delivery ID is required' }; //
+    const existing = db.prepare(`SELECT * FROM deliveries WHERE id=?`).get(id); //
+    if (!existing) return { success: false, error: 'Delivery not found' }; //
+    const qty       = Number(data.quantity_litres ?? existing.quantity_litres); //
+    const price     = Number(data.unit_price      ?? existing.unit_price); //
+    const trips     = Number(data.number_of_trips ?? existing.number_of_trips);
+    const totalAmt  = Math.round((price * trips) * 100) / 100; // Correct: Price * Trips
+    const cashRec   = Number(data.cash_received   ?? existing.cash_received); //
+    const outstanding = Math.max(0, totalAmt - cashRec); //
+    const payStatus = outstanding <= 0 ? 'Paid' : cashRec > 0 ? 'Partial' : 'Unpaid'; //
+    db.prepare(`UPDATE deliveries SET customer_id=?,vehicle_id=?,driver_id=?,service_type=?,quantity_litres=?,number_of_trips=?,unit_price=?,total_amount=?,cash_received=?,outstanding_balance=?,delivery_location=?,payment_status=?,notes=?,delivery_date=? WHERE id=?`).run( //
+      data.customer_id ?? existing.customer_id, //
+      data.vehicle_id  != null ? Number(data.vehicle_id) : existing.vehicle_id, //
+      data.driver_id   != null ? Number(data.driver_id)  : existing.driver_id, //
+      data.service_type       || existing.service_type, //
+      qty, Number(data.number_of_trips ?? existing.number_of_trips), price, totalAmt, cashRec, outstanding, //
+      data.delivery_location  ?? existing.delivery_location, //
+      payStatus, data.notes   ?? existing.notes, //
+      data.delivery_date      || existing.delivery_date, id, //
+    ); //
+    const diff = outstanding - existing.outstanding_balance; //
+    if (diff !== 0) db.prepare(`UPDATE customers SET outstanding_balance = outstanding_balance + ? WHERE id=?`).run(diff, data.customer_id ?? existing.customer_id); //
+    logAction(data.user_name, 'UPDATE', 'deliveries', id, { old: existing, new: data });
+    return { success: true }; //
+  } catch (e) { //
+    console.error('[deliveries:update]', e); //
+    return { success: false, error: e.message }; //
+  } //
 });
 
-ipcMain.handle('deliveries:delete', (_, id) => {
-  const d = db.prepare(`SELECT * FROM deliveries WHERE id=?`).get(id);
-  if (d && d.outstanding_balance > 0) {
-    db.prepare(`UPDATE customers SET outstanding_balance = MAX(0, outstanding_balance - ?) WHERE id=?`).run(d.outstanding_balance, d.customer_id);
-  }
-  db.prepare(`DELETE FROM payments  WHERE delivery_id=?`).run(id);
-  db.prepare(`DELETE FROM deliveries WHERE id=?`).run(id);
-  return { success: true };
+ipcMain.handle('deliveries:generateCompiled', async (_, { ids, user_name }) => {
+  try { return await generateCompiledFiles(ids, user_name); }
+  catch (e) { return { success: false, error: e.message }; }
 });
 
-ipcMain.handle('deliveries:regenerateFiles', async (_, id) => {
-  const files = await generateAllFiles(id);
-  return { success: true, ...files };
+ipcMain.handle('deliveries:delete', (_, { id, user_name }) => { //
+  try { //
+    if (!id) return { success: false, error: 'Delivery ID is required' }; //
+    const d = db.prepare(`SELECT * FROM deliveries WHERE id=?`).get(id); //
+    if (d && d.outstanding_balance > 0) { //
+      db.prepare(`UPDATE customers SET outstanding_balance = MAX(0, outstanding_balance - ?) WHERE id=?`).run(d.outstanding_balance, d.customer_id); //
+    } //
+    logAction(user_name, 'DELETE', 'deliveries', id, d);
+    db.prepare(`DELETE FROM payments  WHERE delivery_id=?`).run(id); //
+    db.prepare(`DELETE FROM deliveries WHERE id=?`).run(id); //
+    return { success: true }; //
+  } catch (e) { //
+    console.error('[deliveries:delete]', e); //
+    return { success: false, error: e.message }; //
+  } //
 });
 
 // PAYMENTS
@@ -721,7 +1020,11 @@ ipcMain.handle('payments:getAll', (_, filters = {}) => {
   if (filters.date_from) { q += ` AND p.payment_date>=?`; params.push(filters.date_from); }
   if (filters.date_to)   { q += ` AND p.payment_date<=?`; params.push(filters.date_to); }
   if (filters.method)    { q += ` AND p.payment_method=?`; params.push(filters.method); }
-  return db.prepare(q + ` ORDER BY p.created_at DESC`).all(...params);
+  try { //
+    return db.prepare(q + ` ORDER BY p.created_at DESC`).all(...params); //
+  } catch (e) { //
+    console.error('[payments:getAll]', e); return { success: false, error: e.message }; //
+  } //
 });
 
 ipcMain.handle('payments:create', (_, data) => {
@@ -743,39 +1046,124 @@ ipcMain.handle('payments:create', (_, data) => {
       }
     }
     db.prepare(`UPDATE customers SET outstanding_balance = MAX(0, outstanding_balance - ?) WHERE id=?`).run(amtPaid, Number(data.customer_id));
+    logAction(data.received_by, 'CREATE', 'payments', null, data);
     return { success: true };
   } catch (e) { return { success: false, error: e.message }; }
 });
 
+ipcMain.handle('payments:update', (_, { id, user_name, ...data }) => {
+  try {
+    const existing = db.prepare(`SELECT * FROM payments WHERE id=?`).get(id);
+    if (!existing) return { success: false, error: 'Payment not found' };
+    
+    const diff = Number(data.amount_paid) - existing.amount_paid;
+    
+    // Update Delivery Balance
+    if (existing.delivery_id) {
+      const del = db.prepare(`SELECT * FROM deliveries WHERE id=?`).get(existing.delivery_id);
+      if (del) {
+        const newCash = del.cash_received + diff;
+        const newOut  = Math.max(0, del.total_amount - newCash);
+        const newStat = newOut <= 0 ? 'Paid' : newCash > 0 ? 'Partial' : 'Unpaid';
+        db.prepare(`UPDATE deliveries SET cash_received=?, outstanding_balance=?, payment_status=? WHERE id=?`)
+          .run(newCash, newOut, newStat, existing.delivery_id);
+      }
+    }
+    
+    // Update Customer Balance
+    db.prepare(`UPDATE customers SET outstanding_balance = MAX(0, outstanding_balance - ?) WHERE id=?`)
+      .run(diff, existing.customer_id);
+      
+    db.prepare(`UPDATE payments SET amount_paid=?, payment_method=?, notes=?, payment_date=? WHERE id=?`)
+      .run(Number(data.amount_paid), data.payment_method, data.notes, data.payment_date, id);
+    
+    logAction(user_name, 'UPDATE', 'payments', id, { old: existing, new: data });
+    return { success: true };
+  } catch (e) {
+    console.error('[payments:update]', e);
+    return { success: false, error: e.message };
+  }
+});
+
+ipcMain.handle('payments:delete', (_, { id, user_name }) => {
+  try {
+    const p = db.prepare(`SELECT * FROM payments WHERE id=?`).get(id);
+    if (!p) return { success: false, error: 'Payment record not found' };
+
+    // Reverse Delivery Balance
+    if (p.delivery_id) {
+      const del = db.prepare(`SELECT * FROM deliveries WHERE id=?`).get(p.delivery_id);
+      if (del) {
+        const newCash = del.cash_received - p.amount_paid;
+        const newOut  = del.total_amount - newCash;
+        const newStat = newOut <= 0 ? 'Paid' : newCash > 0 ? 'Partial' : 'Unpaid';
+        db.prepare(`UPDATE deliveries SET cash_received=?, outstanding_balance=?, payment_status=? WHERE id=?`)
+          .run(newCash, newOut, newStat, p.delivery_id);
+      }
+    }
+
+    // Reverse Customer Balance
+    db.prepare(`UPDATE customers SET outstanding_balance = outstanding_balance + ? WHERE id=?`)
+      .run(p.amount_paid, p.customer_id);
+
+    db.prepare(`DELETE FROM payments WHERE id=?`).run(id);
+    logAction(user_name, 'DELETE', 'payments', id, p);
+    return { success: true };
+  } catch (e) {
+    console.error('[payments:delete]', e);
+    return { success: false, error: e.message };
+  }
+});
+
 ipcMain.handle('payments:dailySummary', (_, date) => {
-  const d = date || new Date().toISOString().split('T')[0];
-  return {
-    total:    db.prepare(`SELECT COALESCE(SUM(amount_paid),0) s FROM payments WHERE payment_date=?`).get(d).s,
-    byMethod: db.prepare(`SELECT payment_method, COUNT(*) count, SUM(amount_paid) total FROM payments WHERE payment_date=? GROUP BY payment_method`).all(d),
-    byDriver: db.prepare(`SELECT dr.full_name as driver_name, COUNT(del.id) deliveries, SUM(del.cash_received) collected FROM deliveries del LEFT JOIN drivers dr ON del.driver_id=dr.id WHERE del.delivery_date=? GROUP BY del.driver_id`).all(d),
-    list:     db.prepare(`SELECT p.*, c.full_name, c.account_number FROM payments p LEFT JOIN customers c ON p.customer_id=c.id WHERE p.payment_date=? ORDER BY p.created_at DESC`).all(d),
-  };
+  try { //
+    const d = date || new Date().toISOString().split('T')[0]; //
+    return { //
+      total:    db.prepare(`SELECT COALESCE(SUM(amount_paid),0) s FROM payments WHERE payment_date=?`).get(d).s, //
+      byMethod: db.prepare(`SELECT payment_method, COUNT(*) count, SUM(amount_paid) total FROM payments WHERE payment_date=? GROUP BY payment_method`).all(d), //
+      byDriver: db.prepare(`SELECT dr.full_name as driver_name, COUNT(del.id) deliveries, SUM(del.cash_received) collected FROM deliveries del LEFT JOIN drivers dr ON del.driver_id=dr.id WHERE del.delivery_date=? GROUP BY del.driver_id`).all(d), //
+      list:     db.prepare(`SELECT p.*, c.full_name, c.account_number FROM payments p LEFT JOIN customers c ON p.customer_id=c.id WHERE p.payment_date=? ORDER BY p.created_at DESC`).all(d), //
+    }; //
+  } catch (e) { //
+    console.error('[payments:dailySummary]', e); //
+    return { success: false, error: e.message }; //
+  } //
 });
 
 // REPORTS
 ipcMain.handle('reports:daily', (_, date) => {
-  const d = date || new Date().toISOString().split('T')[0];
-  const deliveries = db.prepare(`SELECT del.*, c.full_name, c.account_number, v.vehicle_number, dr.full_name as driver_name FROM deliveries del LEFT JOIN customers c ON del.customer_id=c.id LEFT JOIN vehicles v ON del.vehicle_id=v.id LEFT JOIN drivers dr ON del.driver_id=dr.id WHERE del.delivery_date=? ORDER BY del.created_at DESC`).all(d);
-  const summary    = db.prepare(`SELECT COUNT(*) count, COALESCE(SUM(total_amount),0) revenue, COALESCE(SUM(cash_received),0) collected, COALESCE(SUM(outstanding_balance),0) outstanding FROM deliveries WHERE delivery_date=?`).get(d);
-  return { date: d, deliveries, summary };
+  try { //
+    const d = date || new Date().toISOString().split('T')[0]; //
+    const deliveries = db.prepare(`SELECT del.*, c.full_name, c.account_number, v.vehicle_number, dr.full_name as driver_name FROM deliveries del LEFT JOIN customers c ON del.customer_id=c.id LEFT JOIN vehicles v ON del.vehicle_id=v.id LEFT JOIN drivers dr ON del.driver_id=dr.id WHERE del.delivery_date=? ORDER BY del.created_at DESC`).all(d); //
+    const summary    = db.prepare(`SELECT COUNT(*) count, COALESCE(SUM(total_amount),0) revenue, COALESCE(SUM(cash_received),0) collected, COALESCE(SUM(outstanding_balance),0) outstanding FROM deliveries WHERE delivery_date=?`).get(d); //
+    return { date: d, deliveries, summary }; //
+  } catch (e) { //
+    console.error('[reports:daily]', e); //
+    return { success: false, error: e.message }; //
+  } //
 });
 
 ipcMain.handle('reports:vehicle', (_, { vehicleId, dateFrom, dateTo } = {}) => {
-  let q = `SELECT del.*, c.full_name, c.account_number, dr.full_name as driver_name FROM deliveries del LEFT JOIN customers c ON del.customer_id=c.id LEFT JOIN drivers dr ON del.driver_id=dr.id WHERE 1=1`;
-  const p = [];
-  if (vehicleId) { q += ` AND del.vehicle_id=?`; p.push(vehicleId); }
-  if (dateFrom)  { q += ` AND del.delivery_date>=?`; p.push(dateFrom); }
-  if (dateTo)    { q += ` AND del.delivery_date<=?`; p.push(dateTo); }
-  return db.prepare(q + ` ORDER BY del.delivery_date DESC`).all(...p);
+  try { //
+    let q = `SELECT del.*, c.full_name, c.account_number, dr.full_name as driver_name FROM deliveries del LEFT JOIN customers c ON del.customer_id=c.id LEFT JOIN drivers dr ON del.driver_id=dr.id WHERE 1=1`; //
+    const p = []; //
+    if (vehicleId) { q += ` AND del.vehicle_id=?`; p.push(vehicleId); } //
+    if (dateFrom)  { q += ` AND del.delivery_date>=?`; p.push(dateFrom); } //
+    if (dateTo)    { q += ` AND del.delivery_date<=?`; p.push(dateTo); } //
+    return db.prepare(q + ` ORDER BY del.delivery_date DESC`).all(...p); //
+  } catch (e) { //
+    console.error('[reports:vehicle]', e); //
+    return { success: false, error: e.message }; //
+  } //
 });
 
 ipcMain.handle('reports:outstanding', () => {
-  return db.prepare(`SELECT c.id, c.full_name, c.account_number, c.phone, c.area, c.service_type, COALESCE(SUM(d.outstanding_balance),0) as total_outstanding, COUNT(d.id) as delivery_count FROM customers c JOIN deliveries d ON c.id=d.customer_id WHERE d.payment_status != 'Paid' AND d.outstanding_balance > 0 GROUP BY c.id HAVING total_outstanding > 0 ORDER BY total_outstanding DESC`).all();
+  try {
+    return db.prepare(`SELECT c.id, c.full_name, c.account_number, c.phone, c.area, c.service_type, COALESCE(SUM(d.outstanding_balance),0) as total_outstanding, COUNT(d.id) as delivery_count FROM customers c JOIN deliveries d ON c.id=d.customer_id WHERE d.payment_status != 'Paid' AND d.outstanding_balance > 0 GROUP BY c.id HAVING total_outstanding > 0 ORDER BY total_outstanding DESC`).all();
+  } catch (e) {
+    console.error('[reports:outstanding]', e);
+    return { success: false, error: e.message };
+  }
 });
 
 ipcMain.handle('reports:exportCSV', (_, { data, filename }) => {
@@ -789,8 +1177,39 @@ ipcMain.handle('reports:exportCSV', (_, { data, filename }) => {
   } catch (e) { return { success: false, error: e.message }; }
 });
 
+ipcMain.handle('reports:auditLogs', () => {
+  try { return db.prepare(`SELECT * FROM audit_logs ORDER BY timestamp DESC LIMIT 500`).all(); }
+  catch (e) { return { success: false, error: e.message }; }
+});
+
+ipcMain.handle('reports:driverLog', (_, { dateFrom, dateTo } = {}) => {
+  try {
+    let q = `
+      SELECT d.delivery_date, dr.full_name as driver_name, v.vehicle_number,
+             d.number_of_trips, d.delivery_location, c.full_name as customer_name
+      FROM deliveries d
+      LEFT JOIN drivers dr ON d.driver_id = dr.id
+      LEFT JOIN vehicles v ON d.vehicle_id = v.id
+      LEFT JOIN customers c ON d.customer_id = c.id
+      WHERE 1=1
+    `;
+    const p = [];
+    if (dateFrom) { q += ` AND d.delivery_date >= ?`; p.push(dateFrom); }
+    if (dateTo)   { q += ` AND d.delivery_date <= ?`; p.push(dateTo); }
+    q += ` ORDER BY d.delivery_date DESC`;
+    return db.prepare(q).all(...p);
+  } catch (e) {
+    console.error('[reports:driverLog]', e);
+    return { success: false, error: e.message };
+  }
+});
+
 // USERS
-ipcMain.handle('users:getAll', () => db.prepare(`SELECT id,name,email,role,status,created_at FROM users ORDER BY created_at DESC`).all());
+ipcMain.handle('users:getAll', () => { //
+  try { return db.prepare(`SELECT id,name,email,role,status,created_at FROM users ORDER BY created_at DESC`).all(); } //
+  catch (e) { console.error('[users:getAll]', e); return { success: false, error: e.message }; } //
+}); //
+
 
 ipcMain.handle('users:create', (_, data) => {
   try {
@@ -800,33 +1219,59 @@ ipcMain.handle('users:create', (_, data) => {
 });
 
 ipcMain.handle('users:update', (_, { id, ...data }) => {
-  const allowed = ['name','email','password','role','status'];
-  const f = {}; allowed.forEach(k => { if (data[k] !== undefined && data[k] !== '') f[k] = data[k]; });
-  if (!Object.keys(f).length) return { success: false, error: 'Nothing to update' };
-  db.prepare(`UPDATE users SET ${Object.keys(f).map(k=>`${k}=?`).join(',')} WHERE id=?`).run(...Object.values(f), id);
-  return { success: true };
+  try { //
+    if (!id) return { success: false, error: 'User ID is required' }; //
+    const allowed = ['name','email','password','role','status']; //
+    const f = {}; allowed.forEach(k => { if (data[k] !== undefined && data[k] !== '') f[k] = data[k]; }); //
+    if (!Object.keys(f).length) return { success: false, error: 'Nothing to update' }; //
+    db.prepare(`UPDATE users SET ${Object.keys(f).map(k=>`${k}=?`).join(',')} WHERE id=?`).run(...Object.values(f), id); //
+    return { success: true }; //
+  } catch (e) { //
+    console.error('[users:update]', e); //
+    return { success: false, error: e.message }; //
+  } //
 });
 
-ipcMain.handle('users:delete', (_, id) => {
-  db.prepare(`DELETE FROM users WHERE id=?`).run(id);
-  return { success: true };
-});
+ipcMain.handle('users:delete', (_, id) => { //
+  try { //
+    if (!id) return { success: false, error: 'User ID is required' }; //
+    db.prepare(`DELETE FROM users WHERE id=?`).run(id); //
+    return { success: true }; //
+  } catch (e) { //
+    console.error('[users:delete]', e); //
+    return { success: false, error: e.message }; //
+  } //
+}); //
 
 // FILE SYSTEM
 ipcMain.handle('fs:openFolder', (_, folderPath) => {
-  if (folderPath && fs.existsSync(folderPath)) { shell.openPath(folderPath); return { success: true }; }
-  return { success: false, error: 'Folder not found' };
+  try {
+    if (folderPath && fs.existsSync(folderPath)) { shell.openPath(folderPath); return { success: true }; }
+    return { success: false, error: 'Folder not found' };
+  } catch (e) {
+    console.error('[fs:openFolder]', e);
+    return { success: false, error: e.message };
+  }
 });
 
 ipcMain.handle('fs:openFile', (_, filePath) => {
-  if (filePath && fs.existsSync(filePath)) { shell.openPath(filePath); return { success: true }; }
-  return { success: false, error: 'File not found' };
+  try {
+    if (filePath && fs.existsSync(filePath)) { shell.openPath(filePath); return { success: true }; }
+    return { success: false, error: 'File not found' };
+  } catch (e) {
+    console.error('[fs:openFile]', e);
+    return { success: false, error: e.message };
+  }
 });
 
 ipcMain.handle('fs:selectDirectory', async () => {
-  const result = await dialog.showOpenDialog(mainWindow, { properties: ['openDirectory'] });
-  if (!result.canceled && result.filePaths.length > 0) return { success: true, path: result.filePaths[0] };
-  return { success: false };
+  try {
+    const result = await dialog.showOpenDialog(mainWindow, { properties: ['openDirectory'] });
+    if (!result.canceled && result.filePaths.length > 0) return { success: true, path: result.filePaths[0] };
+    return { success: false };
+  } catch (e) {
+    return { success: false, error: e.message };
+  }
 });
 
 ipcMain.handle('fs:fileExists', (_, filePath) => fs.existsSync(filePath));
@@ -875,16 +1320,27 @@ function createWindow() {
     show: false,
     backgroundColor: '#EBF8FF',
   });
+  
+  if (isDev) { //
+    // Clear cache and storage data in development to ensure fresh loads //
+    mainWindow.webContents.session.clearCache(); //
+    mainWindow.webContents.session.clearStorageData(); //
+    mainWindow.webContents.openDevTools(); //
+  } //
 
-  const startUrl = process.env.ELECTRON_START_URL
-    || `file://${path.join(__dirname, '..', 'build', 'index.html')}`;
-  mainWindow.loadURL(startUrl);
+  if (process.env.ELECTRON_START_URL) {
+    mainWindow.loadURL(process.env.ELECTRON_START_URL);
+  } else {
+    mainWindow.loadFile(path.join(__dirname, '..', 'build', 'index.html')).catch(err => {
+      console.error('Failed to load file:', err);
+      dialog.showErrorBox('Loading Error', `Failed to load the application: ${err.message}. Please restart the app.`);
+    });
+  }
 
   mainWindow.once('ready-to-show', () => {
     mainWindow.show();
     mainWindow.maximize();
   });
-
   mainWindow.on('closed', () => { mainWindow = null; });
 }
 

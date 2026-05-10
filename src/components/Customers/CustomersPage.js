@@ -4,13 +4,14 @@ import {
   Table, Thead, Tbody, Tr, Th, Td,
   Modal, ModalOverlay, ModalContent, ModalHeader, ModalBody, ModalFooter, ModalCloseButton,
   FormControl, FormLabel, FormErrorMessage,
-  Input, Select, Textarea, Grid, GridItem,
+  Input, Select, Textarea, Grid, GridItem, Tabs, TabList, Tab, TabPanels, TabPanel,
   useDisclosure, useToast, Divider,
 } from '@chakra-ui/react';
-import { MdAdd, MdEdit, MdDelete, MdVisibility, MdPeople, MdPhone } from 'react-icons/md';
+import { MdAdd, MdEdit, MdDelete, MdVisibility, MdPeople, MdRestore, MdSearch } from 'react-icons/md';
 import { useNavigate } from 'react-router-dom';
 import { PageHeader, StatusBadge, SearchBar, FilterSelect, ConfirmDialog, EmptyState, LoadingState, Card } from '../Layout/SharedComponents';
 import { useSettings } from '../../context/SettingsContext';
+import { useAuth } from '../../context/AuthContext';
 
 const EMPTY_FORM = {
   full_name: '', phone: '', address: '', area: '',
@@ -124,10 +125,13 @@ export default function CustomersPage() {
   const [filterStatus,  setFilterStatus]  = useState('');
   const [filterService, setFilterService] = useState('');
   const [filterType,    setFilterType]    = useState('');
+  const [activeTab,     setActiveTab]     = useState(0);
+
   const { isOpen, onOpen, onClose } = useDisclosure();
   const { isOpen: isDelOpen, onOpen: onDelOpen, onClose: onDelClose } = useDisclosure();
   const toast    = useToast();
   const navigate = useNavigate();
+  const { user } = useAuth();
   const { fmt }  = useSettings();
 
   const load = useCallback(async () => {
@@ -138,6 +142,14 @@ export default function CustomersPage() {
   }, [search, filterStatus, filterService, filterType]);
 
   useEffect(() => { load(); }, [load]);
+
+  useEffect(() => {
+    if (activeTab === 1) {
+      setFilterStatus('Deleted');
+    } else {
+      setFilterStatus('');
+    }
+  }, [activeTab]);
 
   const validate = () => {
     const e = {};
@@ -168,10 +180,24 @@ export default function CustomersPage() {
 
   const handleDelete = async () => {
     if (!deleting) return;
-    await window.api.deleteCustomer(deleting.id);
-    toast({ title: 'Customer deleted', status: 'info', duration: 2000 });
-    onDelClose();
-    load();
+    const result = await window.api.deleteCustomer({ id: deleting.id, user_name: user?.name });
+    if (result.success) {
+      const msg = deleting.status === 'Deleted' ? 'Customer permanently removed' : 'Customer moved to bin';
+      toast({ title: msg, status: 'info', duration: 2000 });
+      onDelClose();
+      load();
+    } else {
+      toast({ title: 'Delete failed', description: result.error, status: 'error', duration: 4000 });
+    }
+  };
+
+  const handleRestore = async (c, ev) => {
+    ev.stopPropagation();
+    const result = await window.api.updateCustomer({ id: c.id, status: 'Active' });
+    if (result.success) {
+      toast({ title: 'Customer restored', status: 'success' });
+      load();
+    }
   };
 
   return (
@@ -179,67 +205,95 @@ export default function CustomersPage() {
       <PageHeader
         title="Customers"
         subtitle={`${customers.length} customer${customers.length !== 1 ? 's' : ''} found`}
-        action={openAdd}
+        action={activeTab === 0 ? openAdd : null}
         actionLabel="Add Customer"
         actionIcon={MdAdd}
       />
 
-      {/* Filters */}
-      <Card mb={5}>
-        <HStack spacing={3} wrap="wrap">
-          <SearchBar value={search} onChange={setSearch} placeholder="Search by name, account, phone..." w="280px" />
-          <FilterSelect value={filterStatus} onChange={setFilterStatus} placeholder="All Statuses" options={STATUSES} />
-          <FilterSelect value={filterService} onChange={setFilterService} placeholder="All Services" options={SERVICE_TYPES} />
-          <FilterSelect value={filterType} onChange={setFilterType} placeholder="All Types" options={CUSTOMER_TYPES} />
-          {(search || filterStatus || filterService || filterType) && (
-            <Button size="sm" variant="ghost" onClick={() => { setSearch(''); setFilterStatus(''); setFilterService(''); setFilterType(''); }}>
-              Clear Filters
-            </Button>
-          )}
-        </HStack>
-      </Card>
+      <Tabs colorScheme="blue" variant="soft-rounded" index={activeTab} onChange={setActiveTab} mb={5}>
+        <TabList bg="white" p={1} borderRadius="xl" border="1px solid" borderColor="gray.100" w="fit-content">
+          <Tab fontSize="sm" fontWeight="600" _selected={{ bg: 'blue.600', color: 'white' }}>Active Customers</Tab>
+          <Tab fontSize="sm" fontWeight="600" _selected={{ bg: 'red.600', color: 'white' }}>Deleted / Archived</Tab>
+        </TabList>
+      </Tabs>
 
-      {/* Table */}
-      <Card p={0}>
-        {loading ? <LoadingState /> : customers.length === 0 ? (
-          <EmptyState icon={MdPeople} title="No customers found" message="Start by adding your first customer." action={openAdd} actionLabel="Add Customer" />
-        ) : (
-          <Box overflowX="auto">
-            <Table variant="simple">
-              <Thead>
-                <Tr>
-                  <Th>Account No.</Th>
-                  <Th>Name</Th>
-                  <Th>Phone</Th>
-                  <Th>Area</Th>
-                  <Th>Type</Th>
-                  <Th>Service</Th>
-                  <Th>Outstanding</Th>
-                  <Th>Status</Th>
-                  <Th>Actions</Th>
-                </Tr>
-              </Thead>
-              <Tbody>
-                {customers.map(c => (
-                  <Tr key={c.id} _hover={{ bg: 'blue.50' }} cursor="pointer" onClick={() => navigate(`/customers/${c.id}`)}>
-                    <Td>
-                      <Text fontSize="xs" fontWeight="700" color="blue.600" fontFamily="mono">{c.account_number}</Text>
-                    </Td>
-                    <Td>
-                      <Text fontSize="sm" fontWeight="600" color="gray.800">{c.full_name}</Text>
-                    </Td>
-                    <Td fontSize="sm" color="gray.600">{c.phone}</Td>
-                    <Td fontSize="sm" color="gray.600">{c.area || '—'}</Td>
-                    <Td><Badge colorScheme={TYPE_COLORS[c.customer_type] || 'gray'} fontSize="10px">{c.customer_type}</Badge></Td>
-                    <Td><Badge colorScheme={SERVICE_COLORS[c.service_type] || 'gray'} fontSize="10px">{c.service_type}</Badge></Td>
-                    <Td>
-                      <Text fontSize="sm" fontWeight="600" color={c.outstanding_balance > 0 ? 'red.500' : 'green.500'}>
-                        {fmt(c.outstanding_balance)}
-                      </Text>
-                    </Td>
-                    <Td><StatusBadge status={c.status} /></Td>
-                    <Td>
-                      <HStack spacing={1}>
+      <VStack spacing={5} align="stretch">
+        {/* Filters */}
+        <Card>
+          <HStack spacing={3} wrap="wrap">
+            <SearchBar value={search} onChange={setSearch} placeholder="Search by name, account, phone..." w="280px" />
+            {activeTab === 0 && <FilterSelect value={filterStatus} onChange={setFilterStatus} placeholder="All Statuses" options={STATUSES} />}
+            <FilterSelect value={filterService} onChange={setFilterService} placeholder="All Services" options={SERVICE_TYPES} />
+            <FilterSelect value={filterType} onChange={setFilterType} placeholder="All Types" options={CUSTOMER_TYPES} />
+            {(search || filterStatus || filterService || filterType) && (
+              <Button size="sm" variant="ghost" onClick={() => { setSearch(''); setFilterStatus(activeTab === 1 ? 'Deleted' : ''); setFilterService(''); setFilterType(''); }}>
+                Clear Filters
+              </Button>
+            )}
+          </HStack>
+        </Card>
+
+        {/* Table */}
+        <Card p={0}>
+          {loading ? <LoadingState /> : customers.length === 0 ? (
+            <EmptyState 
+              icon={activeTab === 0 ? MdPeople : MdDelete} 
+              title={activeTab === 0 ? "No customers found" : "Recycle bin is empty"} 
+              message={activeTab === 0 ? "Start by adding your first customer." : "Deleted customers will appear here."} 
+              action={activeTab === 0 ? openAdd : null} 
+              actionLabel="Add Customer" 
+            />
+          ) : (
+            <Box overflowX="auto">
+              <Table variant="simple">
+                <Thead>
+                  <Tr>
+                    <Th>Account No.</Th>
+                    <Th>Name</Th>
+                    <Th>Phone</Th>
+                    <Th>Area</Th>
+                    <Th>Type</Th>
+                    <Th>Service</Th>
+                    <Th>Outstanding</Th>
+                    <Th>Status</Th>
+                    <Th>Actions</Th>
+                  </Tr>
+                </Thead>
+                <Tbody>
+                  {customers.map(c => (
+                    <Tr key={c.id} _hover={{ bg: 'blue.50' }} cursor="pointer" onClick={() => navigate(`/customers/${c.id}`)}>
+                      <Td>
+                        <Text fontSize="xs" fontWeight="700" color="blue.600" fontFamily="mono">{c.account_number}</Text>
+                      </Td>
+                      <Td>
+                        <Text fontSize="sm" fontWeight="600" color="gray.800">{c.full_name}</Text>
+                      </Td>
+                      <Td fontSize="sm" color="gray.600">{c.phone}</Td>
+                      <Td fontSize="sm" color="gray.600">{c.area || '—'}</Td>
+                      <Td><Badge colorScheme={TYPE_COLORS[c.customer_type] || 'gray'} fontSize="10px">{c.customer_type}</Badge></Td>
+                      <Td><Badge colorScheme={SERVICE_COLORS[c.service_type] || 'gray'} fontSize="10px">{c.service_type}</Badge></Td>
+                      <Td>
+                        <Text fontSize="sm" fontWeight="600" color={c.outstanding_balance > 0 ? 'red.500' : 'green.500'}>
+                          {fmt(c.outstanding_balance)}
+                        </Text>
+                      </Td>
+                      <Td><StatusBadge status={c.status} /></Td>
+                      <Td>
+                        <HStack spacing={1}>
+                        {activeTab === 1 ? (
+                          <>
+                            <Button size="xs" variant="ghost" colorScheme="green" title="Restore" onClick={e => handleRestore(c, e)}>
+                              <Icon as={MdRestore} />
+                            </Button>
+                            <Button size="xs" variant="ghost" colorScheme="red" title="Delete Permanently" onClick={e => openDelete(c, e)}>
+                              <Icon as={MdDelete} />
+                            </Button>
+                            <Button size="xs" variant="ghost" colorScheme="blue" onClick={e => { e.stopPropagation(); navigate(`/customers/${c.id}`); }}>
+                              <Icon as={MdVisibility} />
+                            </Button>
+                          </>
+                        ) : (
+                          <>
                         <Button size="xs" variant="ghost" colorScheme="blue" onClick={e => { e.stopPropagation(); navigate(`/customers/${c.id}`); }}>
                           <Icon as={MdVisibility} />
                         </Button>
@@ -249,15 +303,18 @@ export default function CustomersPage() {
                         <Button size="xs" variant="ghost" colorScheme="red" onClick={e => openDelete(c, e)}>
                           <Icon as={MdDelete} />
                         </Button>
-                      </HStack>
-                    </Td>
-                  </Tr>
-                ))}
-              </Tbody>
-            </Table>
-          </Box>
-        )}
-      </Card>
+                          </>
+                        )}
+                        </HStack>
+                      </Td>
+                    </Tr>
+                  ))}
+                </Tbody>
+              </Table>
+            </Box>
+          )}
+        </Card>
+      </VStack>
 
       {/* Add/Edit modal */}
       <Modal isOpen={isOpen} onClose={onClose} size="2xl" isCentered>
@@ -270,8 +327,13 @@ export default function CustomersPage() {
       {/* Delete confirm */}
       <ConfirmDialog
         isOpen={isDelOpen} onClose={onDelClose} onConfirm={handleDelete}
-        title="Delete Customer"
-        message={`Delete ${deleting?.full_name}? All delivery history will be kept but the customer record will be removed.`}
+        title={deleting?.status === 'Deleted' ? "Permanent Delete" : "Archive Customer"}
+        message={
+          deleting?.status === 'Deleted' 
+            ? `Are you sure? This will PERMANENTLY delete ${deleting?.full_name} and all their delivery/payment history. This cannot be undone.`
+            : `Move ${deleting?.full_name} to the bin? They will be hidden from the active list but their history will be preserved.`
+        }
+        confirmColor="red"
       />
     </Box>
   );

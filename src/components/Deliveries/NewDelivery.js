@@ -20,7 +20,7 @@ export default function NewDelivery() {
   const [form, setForm] = useState({
     customer_id: '', vehicle_id: '', driver_id: '',
     service_type: 'Water Supply', quantity_litres: '',
-    unit_price: '', cash_received: '0',
+    number_of_trips: '1', unit_price: '', cash_received: '0',
     delivery_location: '', notes: '',
     delivery_date: new Date().toISOString().split('T')[0],
     payment_method: 'Cash',
@@ -78,8 +78,9 @@ export default function NewDelivery() {
 
   // Computed values
   const qty      = parseFloat(form.quantity_litres) || 0;
+  const trips    = parseInt(form.number_of_trips) || 1;
   const price    = parseFloat(form.unit_price) || 0;
-  const total    = qty * price;
+  const total    = Math.round((price * trips) * 100) / 100; // Unit Price * Trips
   const received = parseFloat(form.cash_received) || 0;
   const outstanding = Math.max(0, total - received);
   const payStatus   = outstanding <= 0 ? 'Paid' : received > 0 ? 'Partial' : 'Unpaid';
@@ -96,6 +97,10 @@ export default function NewDelivery() {
 
   const handleSubmit = async () => {
     if (!validate()) return;
+    if (!window.api) {
+      toast({ title: 'System loading', description: 'Please wait a moment...', status: 'warning' });
+      return;
+    }
     setSaving(true);
     try {
       const res = await window.api.createDelivery({
@@ -104,6 +109,7 @@ export default function NewDelivery() {
         vehicle_id:       form.vehicle_id  ? Number(form.vehicle_id)  : null,
         driver_id:        form.driver_id   ? Number(form.driver_id)   : null,
         quantity_litres:  qty,
+        number_of_trips:  Number(form.number_of_trips) || 1,
         unit_price:       price,
         cash_received:    received,
         received_by:      user?.name || 'System',
@@ -145,6 +151,7 @@ export default function NewDelivery() {
                   <ResultRow label="Customer" value={customer?.full_name || ''} />
                   <ResultRow label="Account" value={customer?.account_number || ''} />
                   <ResultRow label="Total" value={fmt(total)} />
+                  <ResultRow label="Trips" value={form.number_of_trips} />
                   <ResultRow label="Received" value={fmt(received)} />
                   <ResultRow label="Outstanding" value={fmt(outstanding)} color={outstanding > 0 ? 'red.600' : 'green.600'} />
                 </Grid>
@@ -300,9 +307,14 @@ export default function NewDelivery() {
                 <FormErrorMessage>{errors.quantity_litres}</FormErrorMessage>
               </FormControl>
 
+              <FormControl>
+                <FormLabel fontSize="sm">No. of Trips</FormLabel>
+                <Input type="number" value={form.number_of_trips} onChange={e => hc('number_of_trips', e.target.value)} min={1} />
+              </FormControl>
+
               <FormControl isRequired isInvalid={!!errors.unit_price}>
-                <FormLabel fontSize="sm">Unit Price ({settings.currency})</FormLabel>
-                <Input type="number" value={form.unit_price} onChange={e => hc('unit_price', e.target.value)} placeholder="per litre" min={0} />
+                <FormLabel fontSize="sm">Price per Trip ({settings.currency})</FormLabel>
+                <Input type="number" step="0.01" value={form.unit_price} onChange={e => hc('unit_price', e.target.value)} placeholder="0.00" min={0} />
                 <FormErrorMessage>{errors.unit_price}</FormErrorMessage>
               </FormControl>
 
@@ -321,7 +333,7 @@ export default function NewDelivery() {
             <Grid templateColumns="repeat(2, 1fr)" gap={4}>
               <FormControl>
                 <FormLabel fontSize="sm">Cash Received ({settings.currency})</FormLabel>
-                <Input type="number" value={form.cash_received} onChange={e => hc('cash_received', e.target.value)} min={0} max={total} />
+                <Input type="number" step="0.01" value={form.cash_received} onChange={e => hc('cash_received', e.target.value)} min={0} max={total} />
               </FormControl>
               <FormControl>
                 <FormLabel fontSize="sm">Payment Method</FormLabel>
@@ -346,6 +358,8 @@ export default function NewDelivery() {
             <VStack spacing={3} align="stretch">
               <SummaryRow label="Quantity" value={qty > 0 ? `${qty.toLocaleString()} L` : '—'} light />
               <SummaryRow label="Unit Price" value={price > 0 ? fmt(price) : '—'} light />
+              <SummaryRow label="Trips" value={trips} light /> {/* Display trips */}
+              <SummaryRow label="Calculation" value={`${fmt(price)} × ${trips} trip(s)`} light />
               <Divider borderColor="rgba(255,255,255,0.2)" />
               <SummaryRow label="Total Amount" value={fmt(total)} large />
               <SummaryRow label="Cash Received" value={fmt(received)} light />

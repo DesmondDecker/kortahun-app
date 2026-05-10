@@ -79,6 +79,7 @@ export default function DriversPage() {
   const toast = useToast();
 
   const load = useCallback(async () => {
+    if (!window.api) return;
     setLoading(true);
     const [d, v] = await Promise.all([
       window.api.getDrivers({ search, status: filterStatus }),
@@ -104,6 +105,7 @@ export default function DriversPage() {
 
   const handleSave = async () => {
     if (!validate()) return;
+    if (!window.api) return;
     setSaving(true);
     const result = editing
       ? await window.api.updateDriver({ id: editing.id, ...form })
@@ -115,6 +117,7 @@ export default function DriversPage() {
 
   const handleDelete = async () => {
     if (!deleting) return;
+    if (!window.api) return;
     const result = await window.api.deleteDriver(deleting.id);
     if (result?.success) {
       toast({ title: 'Driver deleted', status: 'info', duration: 2000 });
