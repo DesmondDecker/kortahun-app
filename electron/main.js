@@ -516,7 +516,7 @@ async function generateCompiledFiles(ids, userName) {
   const doc = new Document({
     sections: [{
       children: [
-        new Paragraph({ alignment: AlignmentType.CENTER, children: [new TextRun({ text: s.company_name, bold: true, size: 32 })] }),
+        new Paragraph({ alignment: AlignmentType.CENTER, children: [new TextRun({ text: s.company_name || 'Kortahun United', bold: true, size: 32 })] }),
         new Paragraph({ alignment: AlignmentType.CENTER, text: 'COMPILED DELIVERY SUMMARY' }),
         new Paragraph({ text: '' }),
         new Paragraph({ children: [new TextRun({ text: `Customer: ${customer.full_name} (${customer.account_number})`, bold: true })] }),
@@ -546,7 +546,7 @@ async function generateCompiledFiles(ids, userName) {
   pdfDoc.pipe(stream);
 
   pdfDoc.rect(0, 0, pdfDoc.page.width, 80).fill('#1A56DB');
-  pdfDoc.fillColor('white').fontSize(20).font('Helvetica-Bold').text(s.company_name, 50, 30);
+  pdfDoc.fillColor('white').fontSize(20).font('Helvetica-Bold').text(s.company_name || 'Kortahun United', 50, 30);
   pdfDoc.fontSize(10).font('Helvetica').text('COMPILED INVOICE', 50, 55, { align: 'right', width: pdfDoc.page.width - 100 });
 
   pdfDoc.fillColor('#333').fontSize(12).text(`Bill To: ${customer.full_name}`, 50, 110);
@@ -571,13 +571,13 @@ async function generateCompiledFiles(ids, userName) {
   pdfDoc.moveTo(350, y).lineTo(550, y).stroke('#EEE');
   y += 15;
   pdfDoc.font('Helvetica').text('Combined Total:', 350, y).text(fmt(totalAmt), 450, y);
-  y += 15;
+  y += 15; //
   pdfDoc.text('Total Received:', 350, y).text(fmt(totalPaid), 450, y);
   y += 15;
   pdfDoc.fillColor('red').font('Helvetica-Bold').text('Total Outstanding:', 350, y).text(fmt(totalDue), 450, y);
 
   pdfDoc.end();
-  await new Promise(r => stream.on('finish', r));
+  await new Promise(r => stream.on('finish', r)); //
   logAction(userName, 'GENERATE_COMPILED', 'deliveries', null, { count: ids.length, total: totalAmt });
   
   return { success: true, folderPath: folder, docxPath, pdfPath };

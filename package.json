@@ -60,10 +60,7 @@
     ],
     "extraResources": [],
     "win": {
-      "target": [
-        { "target": "nsis",     "arch": ["x64"] },
-        { "target": "portable", "arch": ["x64"] }
-      ],
+      "target": "nsis",
       "icon": "assets/icon.ico"
     },
     "nsis": {
