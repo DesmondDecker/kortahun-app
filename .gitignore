@@ -1,0 +1,8 @@
+node_modules/
+build/
+dist/
+electron/kortahun.sqlite
+*.sqlite
+.env.local
+.DS_Store
+Exports/

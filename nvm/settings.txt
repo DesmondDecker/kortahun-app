@@ -1,0 +1,2 @@
+root: C:\Users\Bruger\Downloads\kortahun-app\nvm
+path: C:\nvm4w\nvmm\nodejs
